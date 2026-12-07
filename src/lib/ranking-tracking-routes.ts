@@ -221,16 +221,21 @@ export function createRankingTrackingRouter(
   const listLinks = (accountId: (request: Request) => string) =>
     wrap(async (request, response) => {
       const page = trackingPage(request.query);
-      const items = await database.publicRankingLink.findMany({
-        where: { queueMasterId: accountId(request), ...trackingBefore("issuedAt", page.cursor) },
-        select: linkSelection,
-        orderBy: [{ issuedAt: "desc" }, { id: "desc" }],
-        take: page.limit + 1,
-      });
+      const where = { queueMasterId: accountId(request) };
+      const [items, totalCount] = await Promise.all([
+        database.publicRankingLink.findMany({
+          where: { ...where, ...trackingBefore("issuedAt", page.cursor) },
+          select: linkSelection,
+          orderBy: [{ issuedAt: "desc" }, { id: "desc" }],
+          take: page.limit + 1,
+        }),
+        database.publicRankingLink.count({ where }),
+      ]);
       const visible = items.slice(0, page.limit);
       const last = visible.at(-1);
       send(response, {
         items: visible,
+        totalCount,
         nextCursor:
           items.length > page.limit && last ? trackingCursor(last.issuedAt, last.id) : null,
       });
@@ -260,22 +265,26 @@ export function createRankingTrackingRouter(
       });
       if (!link) throw notFound("Tracking link not found.");
       const page = trackingPage(request.query);
-      const items = await database.publicRankingVisit.findMany({
-        where: {
-          linkId: link.id,
-          expiresAt: { gt: new Date() },
-          ...(page.status ? { locationStatus: page.status } : {}),
-          ...trackingBefore("openedAt", page.cursor),
-        },
-        select: visitSelection,
-        orderBy: [{ openedAt: "desc" }, { id: "desc" }],
-        take: page.limit + 1,
-      });
+      const where = {
+        linkId: link.id,
+        expiresAt: { gt: new Date() },
+        ...(page.status ? { locationStatus: page.status } : {}),
+      };
+      const [items, totalCount] = await Promise.all([
+        database.publicRankingVisit.findMany({
+          where: { ...where, ...trackingBefore("openedAt", page.cursor) },
+          select: visitSelection,
+          orderBy: [{ openedAt: "desc" }, { id: "desc" }],
+          take: page.limit + 1,
+        }),
+        database.publicRankingVisit.count({ where }),
+      ]);
       const visible = items.slice(0, page.limit);
       const last = visible.at(-1);
       send(response, {
         link,
         items: visible,
+        totalCount,
         nextCursor:
           items.length > page.limit && last ? trackingCursor(last.openedAt, last.id) : null,
       });

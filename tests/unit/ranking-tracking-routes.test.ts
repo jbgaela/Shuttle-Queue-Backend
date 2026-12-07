@@ -63,6 +63,7 @@ function fixture() {
           ? link
           : null,
       findMany: async ({ where }: any) => (where.queueMasterId === "owner" ? [link] : []),
+      count: async ({ where }: any) => (where.queueMasterId === "owner" ? 1 : 0),
     },
     publicRankingVisit: {
       create: async ({ data }: any) => {
@@ -112,6 +113,12 @@ function fixture() {
           )
           .map(({ visitKeyHash: _secret, ...visit }) => visit);
       },
+      count: async ({ where }: any) =>
+        [...visits.values()].filter(
+          (visit) =>
+            matches(visit, where) &&
+            (!where.locationStatus || visit.locationStatus === where.locationStatus),
+        ).length,
     },
   };
   const auth: RequestHandler = (request: any, response, next) => {
