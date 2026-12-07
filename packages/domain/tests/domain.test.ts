@@ -1383,24 +1383,35 @@ test("bounds large queues deterministically with independent gender and skill po
     8001,
   );
 
-  const skillPools = [
-    ...Array.from({ length: 50 }, (_, index) =>
-      make(`beginner-${index}`, index % 2 ? "FEMALE" : "MALE", "BEGINNER", 2),
-    ),
-    ...Array.from({ length: 50 }, (_, index) =>
-      make(`intermediate-${index}`, index % 2 ? "FEMALE" : "MALE", "INTERMEDIATE", 4),
-    ),
+  const lowerSkillLevels: Array<[MatchPlayer["skillLevel"], number]> = [
+    ["NEWBIE", 1],
+    ["BEGINNER", 2],
+    ["UPPER_BEGINNER", 3],
+    ["INTERMEDIATE", 4],
   ];
-  const sameSkill = suggestMatch(skillPools, "SAME_SKILL", history);
+  const lowerSkillPools = lowerSkillLevels.flatMap(([skillLevel, weight]) =>
+    Array.from({ length: 24 }, (_, index) => ({
+      ...make(`lower-${skillLevel}-${index}`, "MALE", skillLevel, weight),
+      gamesPlayed: 10,
+    })),
+  );
+  const upperSkillPools = [
+    make("upper-intermediate-0", "MALE", "UPPER_INTERMEDIATE", 5),
+    make("upper-intermediate-1", "MALE", "UPPER_INTERMEDIATE", 5),
+    make("advanced-0", "MALE", "ADVANCED", 6),
+    make("advanced-1", "MALE", "ADVANCED", 6),
+  ];
+  const sameSkill = suggestMatch([...lowerSkillPools, ...upperSkillPools], "SAME_SKILL", history);
   assert.ok(sameSkill);
-  assert.equal(
-    new Set([...sameSkill.teamA, ...sameSkill.teamB].map((player) => player.skillLevel)).size,
-    1,
+  assert.equal(sameSkill.teamATotal, 11);
+  assert.equal(sameSkill.teamBTotal, 11);
+  assert.deepEqual(
+    [
+      ...new Set([...sameSkill.teamA, ...sameSkill.teamB].map((player) => player.skillLevel)),
+    ].sort(),
+    ["ADVANCED", "UPPER_INTERMEDIATE"],
   );
-  assert.equal(
-    (sameSkill.explanation.searchStats as { evaluatedCount: number }).evaluatedCount,
-    16000,
-  );
+  assert.equal((sameSkill.explanation.searchStats as { bounded: boolean }).bounded, true);
 });
 
 test("Guided hard constraints cover roles, skills, duplicate IDs, locked pairs, and gender alternatives", () => {

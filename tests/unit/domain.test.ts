@@ -20,6 +20,7 @@ import {
   validateBalancedLineup,
   validateGuidedLineup,
   validateMixedDoublesLineup,
+  validateMatchmakingConstraints,
   type MatchPlayer,
 } from "../../src/lib/matchmaking.js";
 import { validateScores } from "../../src/lib/score.js";
@@ -769,19 +770,86 @@ test("balanced eligibility is evaluated before late penalties and exclusions", (
   );
 });
 
-test("same-skill mode keeps hard eligibility and exclusions cycle through another split", () => {
-  const players = ["a", "b", "c", "d"].map((id) => player(id, Gender.MALE, 2));
-  assert.equal(
-    suggestMatch(
-      [...players.slice(0, 3), player("d", Gender.MALE, 3)],
-      MatchmakingMode.SAME_SKILL,
-      history,
-    ),
-    null,
+test("same-skill mode balances mixed skill levels and cycles through alternatives", () => {
+  const make = (
+    id: string,
+    skillLevel: MatchPlayer["skillLevel"],
+    skillWeight: number,
+  ): MatchPlayer => ({ ...player(id, Gender.MALE, skillWeight), skillLevel });
+
+  const newbieBeginnerPlayers = [
+    make("newbie-1", "NEWBIE", 1),
+    make("beginner-1", "BEGINNER", 2),
+    make("newbie-2", "NEWBIE", 1),
+    make("beginner-2", "BEGINNER", 2),
+  ];
+  const newbieBeginner = suggestMatch(newbieBeginnerPlayers, MatchmakingMode.SAME_SKILL, history);
+  assert.ok(newbieBeginner);
+  assert.equal(newbieBeginner.teamATotal, 3);
+  assert.equal(newbieBeginner.teamBTotal, 3);
+  assert.deepEqual(
+    newbieBeginner.teamA.map((item) => item.skillLevel).sort(),
+    newbieBeginner.teamB.map((item) => item.skillLevel).sort(),
   );
-  const first = suggestMatch(players, MatchmakingMode.OPEN, history);
+  assert.equal(
+    validateMatchmakingConstraints(
+      MatchmakingMode.SAME_SKILL,
+      newbieBeginner.teamA,
+      newbieBeginner.teamB,
+    ).valid,
+    true,
+  );
+
+  const advancedPlayers = [
+    make("intermediate", "INTERMEDIATE", 4),
+    make("advanced", "ADVANCED", 6),
+    make("upper-intermediate-1", "UPPER_INTERMEDIATE", 5),
+    make("upper-intermediate-2", "UPPER_INTERMEDIATE", 5),
+  ];
+  const advanced = suggestMatch(advancedPlayers, MatchmakingMode.SAME_SKILL, history);
+  assert.ok(advanced);
+  assert.equal(advanced.teamATotal, 10);
+  assert.equal(advanced.teamBTotal, 10);
+  const advancedProfiles = [
+    advanced.teamA
+      .map((item) => item.skillWeight)
+      .sort((a, b) => a - b)
+      .join("+"),
+    advanced.teamB
+      .map((item) => item.skillWeight)
+      .sort((a, b) => a - b)
+      .join("+"),
+  ].sort();
+  assert.deepEqual(advancedProfiles, ["4+6", "5+5"]);
+  assert.equal(
+    validateMatchmakingConstraints(MatchmakingMode.SAME_SKILL, advanced.teamA, advanced.teamB)
+      .valid,
+    true,
+  );
+
+  const differentMixPlayers = [
+    make("beginner", "BEGINNER", 2),
+    make("advanced-different", "ADVANCED", 6),
+    make("upper-beginner", "UPPER_BEGINNER", 3),
+    make("upper-intermediate", "UPPER_INTERMEDIATE", 5),
+  ];
+  const differentMix = suggestMatch(differentMixPlayers, MatchmakingMode.SAME_SKILL, history);
+  assert.ok(differentMix);
+  assert.equal(differentMix.teamATotal, 8);
+  assert.equal(differentMix.teamBTotal, 8);
+
+  const unequalPlayers = [
+    make("unequal-1", "BEGINNER", 2),
+    make("unequal-2", "BEGINNER", 2),
+    make("unequal-3", "BEGINNER", 2),
+    make("unequal-4", "UPPER_BEGINNER", 3),
+  ];
+  assert.equal(suggestMatch(unequalPlayers, MatchmakingMode.SAME_SKILL, history), null);
+
+  const sameSkillPlayers = ["a", "b", "c", "d"].map((id) => make(id, "BEGINNER", 2));
+  const first = suggestMatch(sameSkillPlayers, MatchmakingMode.SAME_SKILL, history);
   assert.ok(first);
-  const next = suggestMatch(players, MatchmakingMode.OPEN, history, [first.key]);
+  const next = suggestMatch(sameSkillPlayers, MatchmakingMode.SAME_SKILL, history, [first.key]);
   assert.ok(next);
   assert.notEqual(next.key, first.key);
 });

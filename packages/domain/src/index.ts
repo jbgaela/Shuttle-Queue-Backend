@@ -490,7 +490,7 @@ export type MatchmakingOptions = {
   synergyTeams?: Array<Pick<DomainSynergyTeam, "id" | "queuePlayerIds">>;
 };
 const DEFAULT_BALANCED_STRENGTH_GAP = 1;
-export const MATCHMAKING_ALGORITHM = "v13-undefeated-ordered-gap-fallback";
+export const MATCHMAKING_ALGORITHM = "v14-same-skill-equal-team-totals";
 export const UNDEFEATED_CHALLENGE_MINIMUM_MATCHES = 5;
 export const UNDEFEATED_CHALLENGE_RANK_LIMIT = 3;
 
@@ -847,13 +847,13 @@ export function validateMatchmakingConstraints(
         );
   }
   if (mode === "SAME_SKILL") {
-    const weights = [...teamA, ...teamB].map((player) => effectiveWeightFor(player));
-    const valid = weights.every((weight) => weight === weights[0]);
-    return valid
+    const teamATotal = teamA.reduce((sum, player) => sum + effectiveWeightFor(player), 0);
+    const teamBTotal = teamB.reduce((sum, player) => sum + effectiveWeightFor(player), 0);
+    return teamATotal === teamBTotal
       ? generatedGenderResult()
       : invalidConstraint(
           "MODE_CONSTRAINT_VIOLATION",
-          "Same skill matchups require identical effective player strength.",
+          "Same skill matchups require equal effective team strength totals.",
         );
   }
   if (mode === "OPEN" && isProhibitedGeneratedNewbieMatch(teamA, teamB)) {
@@ -933,17 +933,20 @@ const quartetKey = (players: MatchPlayer[]) =>
     .map((player) => player.id)
     .sort()
     .join(":");
-const forEachCombination = <T>(items: T[], size: number, callback: (selected: T[]) => void) => {
-  const walk = (start: number, selected: T[]) => {
-    if (selected.length === size) {
-      callback([...selected]);
-      return;
-    }
+const forEachCombination = <T>(
+  items: T[],
+  size: number,
+  callback: (selected: T[]) => boolean | void,
+) => {
+  const walk = (start: number, selected: T[]): boolean => {
+    if (selected.length === size) return callback([...selected]) === false;
     for (let index = start; index <= items.length - (size - selected.length); index += 1) {
       selected.push(items[index]!);
-      walk(index + 1, selected);
+      const shouldStop = walk(index + 1, selected);
       selected.pop();
+      if (shouldStop) return true;
     }
+    return false;
   };
   walk(0, []);
 };
@@ -963,6 +966,14 @@ const partitions = <T>(players: T[]) => {
       [b, c],
     ],
   ] as [T[], T[]][];
+};
+const sameSkillMixDifference = (teamA: MatchPlayer[], teamB: MatchPlayer[]) => {
+  const teamASkillWeights = teamA.map(effectiveWeightFor).sort((a, b) => a - b);
+  const teamBSkillWeights = teamB.map(effectiveWeightFor).sort((a, b) => a - b);
+  return teamASkillWeights.reduce(
+    (difference, weight, index) => difference + Math.abs(weight - teamBSkillWeights[index]!),
+    0,
+  );
 };
 const isAllowedNewbiePartner = (player: MatchPlayer) =>
   effectiveLevelFor(player) === "BEGINNER" || effectiveLevelFor(player) === "UPPER_BEGINNER";
@@ -1002,6 +1013,17 @@ const hasSynergyCompatiblePartition = (group: MatchPlayer[]) =>
         );
       }),
   );
+const hasLegalSameSkillPartition = (group: MatchPlayer[]) =>
+  partitions(group).some(([teamA, teamB]) => {
+    const teamATotal = teamA.reduce((sum, player) => sum + effectiveWeightFor(player), 0);
+    const teamBTotal = teamB.reduce((sum, player) => sum + effectiveWeightFor(player), 0);
+    return (
+      teamATotal === teamBTotal &&
+      !teamA.some((player) => teamB.some((candidate) => sameSynergyTeam(player, candidate))) &&
+      !isProhibitedGeneratedGenderMatch(teamA, teamB) &&
+      !isProhibitedGeneratedNewbieMatch(teamA, teamB)
+    );
+  });
 const compare = (a: (number[] | number | string)[], b: (number[] | number | string)[]) => {
   for (let i = 0; i < a.length; i += 1) {
     const left = a[i];
@@ -1130,23 +1152,10 @@ const boundedEligiblePools = (
         previouslySkippedPlayerIds,
       ),
     );
-  if (mode === "SAME_SKILL")
-    return (
-      [
-        "NEWBIE",
-        "BEGINNER",
-        "UPPER_BEGINNER",
-        "INTERMEDIATE",
-        "UPPER_INTERMEDIATE",
-        "ADVANCED",
-      ] as const
-    ).map((skillLevel) =>
-      diversePool(
-        eligible.filter((player) => effectiveLevelFor(player) === skillLevel),
-        MAX_MATCHMAKING_POOL,
-        previouslySkippedPlayerIds,
-      ),
-    );
+  if (mode === "SAME_SKILL") {
+    const pool = diversePool(eligible, MAX_MATCHMAKING_POOL, previouslySkippedPlayerIds);
+    return [pool.sort((a, b) => matchmakingPlayerCompare(a, b, previouslySkippedPlayerIds))];
+  }
   return [diversePool(eligible, MAX_MATCHMAKING_POOL, previouslySkippedPlayerIds)];
 };
 type GuidedTeam = [MatchPlayer, MatchPlayer];
@@ -1453,7 +1462,9 @@ const challengeGroupKey = (teamA: MatchPlayer[], teamB: MatchPlayer[]) =>
     .join(",");
 const combinationValues = (players: MatchPlayer[], size: number) => {
   const values: MatchPlayer[][] = [];
-  forEachCombination(players, size, (selected) => values.push(selected));
+  forEachCombination(players, size, (selected) => {
+    values.push(selected);
+  });
   return values;
 };
 type ChallengePartition = {
@@ -1860,11 +1871,7 @@ export function suggestMatch(
       return false;
     if (mode === "SAME_GENDER" && genders.size !== 1) return false;
     if (mode === "MIXED_DOUBLES" && !isMixedDoublesGroup(group)) return false;
-    if (
-      mode === "SAME_SKILL" &&
-      new Set(group.map((player) => effectiveWeightFor(player))).size !== 1
-    )
-      return false;
+    if (mode === "SAME_SKILL" && !hasLegalSameSkillPartition(group)) return false;
     if (
       mode !== "GUIDED" &&
       group.some((player) => player.skillLevel === "NEWBIE") &&
@@ -1901,15 +1908,21 @@ export function suggestMatch(
     for (const pool of searchPools) {
       let enumeratedGroups = 0;
       forEachCombination(pool, 4, (group) => {
-        if (boundedSearch && enumeratedGroups >= MAX_BOUNDED_GROUPS) return;
-        enumeratedGroups += 1;
+        if (boundedSearch && enumeratedGroups >= MAX_BOUNDED_GROUPS) {
+          if (mode === "SAME_SKILL") return false;
+          return;
+        }
+        if (mode !== "SAME_SKILL" || !boundedSearch) enumeratedGroups += 1;
         evaluatedGroups += 1;
         if (!validGroup(group)) return;
+        if (mode === "SAME_SKILL" && boundedSearch) enumeratedGroups += 1;
         candidateGroups.push(group);
         candidateMinimumGames = Math.min(
           candidateMinimumGames,
           ...group.map((player) => player.gamesPlayed),
         );
+        if (mode === "SAME_SKILL" && boundedSearch && enumeratedGroups >= MAX_BOUNDED_GROUPS)
+          return false;
       });
       boundedGroups = boundedGroups || (boundedSearch && enumeratedGroups >= MAX_BOUNDED_GROUPS);
     }
@@ -1970,6 +1983,7 @@ export function suggestMatch(
         continue;
       const teamATotal = teamA.reduce((sum, player) => sum + effectiveWeightFor(player), 0);
       const teamBTotal = teamB.reduce((sum, player) => sum + effectiveWeightFor(player), 0);
+      if (mode === "SAME_SKILL" && teamATotal !== teamBTotal) continue;
       if (mode === "BALANCED" && Math.abs(teamATotal - teamBTotal) !== strengthGap!) continue;
       const keyString = `${teamA
         .map((player) => player.id)
@@ -2000,6 +2014,7 @@ export function suggestMatch(
         (sameSynergyTeam(teamB[0]!, teamB[1]!)
           ? 0
           : Math.abs(effectiveWeightFor(teamB[0]!) - effectiveWeightFor(teamB[1]!)));
+      const skillMixDifference = mode === "SAME_SKILL" ? sameSkillMixDifference(teamA, teamB) : 0;
       const lowestGames = group.filter(
         (player) => player.gamesPlayed === candidateMinimumGames,
       ).length;
@@ -2054,7 +2069,7 @@ export function suggestMatch(
               allPairValues.reduce((sum, value) => sum + value, 0),
               allQuartetRepeats,
               -previouslySkippedCount,
-              mode === "SAME_SKILL" ? skillSpread : 0,
+              0,
               group.map((player) => player.gamesPlayed).sort((a, b) => a - b),
               sorted
                 .map((player) =>
@@ -2067,6 +2082,7 @@ export function suggestMatch(
               allPartners,
               0,
               Math.abs(teamATotal - teamBTotal),
+              skillMixDifference,
               sorted.map((player) => player.id).join(","),
               keyString,
             ];
