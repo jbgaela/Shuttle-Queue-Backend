@@ -1582,7 +1582,7 @@ function validateUndefeatedChallengeStart(match: any, currentPlayers: any[]) {
     : [];
   if (!selectedIds.length) return;
   const qualifiedIds = new Set(
-    undefeatedChallengePlayers(currentPlayers.map((player) => challengeInput(player))).map(
+    undefeatedChallengePlayers(currentPlayers.map((player: any) => challengeInput(player))).map(
       ({ player }) => player.id,
     ),
   );
@@ -1636,16 +1636,17 @@ function matchView(match: any) {
     typeof match.suggestionExplanation === "object" &&
     Boolean((match.suggestionExplanation as Record<string, unknown>).autoCreate) &&
     !(match.suggestionExplanation as Record<string, unknown>).overrideToManual;
-  const matchupAdvisory = autoCreate
-    ? null
-    : lowSkillLoneFemaleAdvisory(
-        participants
-          .filter((participant: any) => participant.team === TeamSide.A)
-          .map(toAdvisoryPlayer),
-        participants
-          .filter((participant: any) => participant.team === TeamSide.B)
-          .map(toAdvisoryPlayer),
-      );
+  const matchupAdvisory =
+    autoCreate || match.source === MatchSource.MANUAL
+      ? null
+      : lowSkillLoneFemaleAdvisory(
+          participants
+            .filter((participant: any) => participant.team === TeamSide.A)
+            .map(toAdvisoryPlayer),
+          participants
+            .filter((participant: any) => participant.team === TeamSide.B)
+            .map(toAdvisoryPlayer),
+        );
   return {
     id: match.id,
     status: match.status,
@@ -3997,6 +3998,7 @@ async function createMatch(
     throw badRequest("Choose one player per team for singles or doubles.");
   const queueMasterId = authUser(request).id;
   const manualQueue = !body.suggestionToken && !body.courtId;
+  const manualMatch = !body.suggestionToken && !body.suggestionPayload;
   const settings = (await ensureWorkspace(queueMasterId)).settings;
   const matchId = await withTransactionRetry(async (tx) => {
     const scoringWorkspace = await tx.queueWorkspace.findUniqueOrThrow({
@@ -4028,7 +4030,9 @@ async function createMatch(
           QueuePlayerStatus.PLAYING,
           QueuePlayerStatus.RESTING,
         ]
-      : [QueuePlayerStatus.WAITING];
+      : manualMatch
+        ? [QueuePlayerStatus.WAITING, QueuePlayerStatus.RESTING]
+        : [QueuePlayerStatus.WAITING];
     if (
       players.length !== all.length ||
       players.some((player: any) => !allowed.includes(player.status))
@@ -4065,10 +4069,11 @@ async function createMatch(
     const synergyError = validateSynergyLineup(teamAPlayers, teamBPlayers, synergyTeams as any);
     if (body.suggestionPayload?.mode === MatchmakingMode.GUIDED && !body.overrideToManual)
       validateGuidedMutation(teamAPlayers, teamBPlayers, synergyError);
-    else if (synergyError) throw conflict("SYNERGY_TEAM_LINEUP", synergyError);
-    generatedMatchupAdvisory = autoCreateMatch
-      ? null
-      : lowSkillLoneFemaleAdvisory(teamAPlayers, teamBPlayers);
+    else if (!manualMatch && synergyError) throw conflict("SYNERGY_TEAM_LINEUP", synergyError);
+    generatedMatchupAdvisory =
+      manualMatch || autoCreateMatch
+        ? null
+        : lowSkillLoneFemaleAdvisory(teamAPlayers, teamBPlayers);
     if (body.suggestionPayload && !body.overrideToManual) {
       const suggestionSynergyError = validateSynergyLineup(
         teamAPlayers,
@@ -4168,13 +4173,39 @@ async function createMatch(
         { canConvertToManual: true, originalMode: body.suggestionPayload.mode },
       );
     }
-    if (body.courtId || body.suggestionToken)
+    if (!manualMatch && (body.courtId || body.suggestionToken))
       assertPlayersRestEligible(players, settings.minimumRestMinutes);
     const court = body.courtId
       ? await tx.court.findFirst({ where: owner(request, body.courtId) })
       : null;
     if (body.courtId && (!court || court.status !== CourtStatus.AVAILABLE || court.currentMatchId))
       throw conflict("COURT_NOT_AVAILABLE", "The selected court is not available.");
+    if (manualMatch && court) {
+      const playerIds = { in: all };
+      const activeMatch = await tx.match.findFirst({
+        where: {
+          queueMasterId,
+          status: MatchStatus.IN_PROGRESS,
+          participants: { some: { queuePlayerId: playerIds } },
+        },
+        select: { id: true },
+      });
+      if (activeMatch)
+        throw conflict("PLAYER_BUSY", "One or more players are already playing another match.");
+      const queuedReservation = await tx.match.findFirst({
+        where: {
+          queueMasterId,
+          status: MatchStatus.QUEUED,
+          participants: { some: { queuePlayerId: playerIds } },
+        },
+        select: { id: true },
+      });
+      if (queuedReservation)
+        throw conflict(
+          "PLAYER_RESERVED",
+          "One or more players are reserved by another queued matchup.",
+        );
+    }
     if (court && generatedMatchupAdvisory && body.playerPreferenceConfirmed !== true)
       throw conflict(
         "PLAYER_PREFERENCE_CONFIRMATION_REQUIRED",
@@ -4345,7 +4376,16 @@ async function createMatch(
       queueMasterId,
       all,
       new Date(),
-      new Map(all.map((id) => [id, { manualPriority: 0, priorityReason: null }])),
+      new Map(
+        all.map((id) => [
+          id,
+          {
+            manualPriority: 0,
+            priorityReason: null,
+            ...(manualMatch && court ? { restStartedAt: null } : {}),
+          },
+        ]),
+      ),
     );
     if (court) await serveLatePenalties(tx, queueMasterId, all);
     await tx.queueWorkspace.update({
@@ -4379,6 +4419,7 @@ api.post(
       if (!match) throw notFound("Match not found.");
       if (match.status !== MatchStatus.QUEUED)
         throw conflict("MATCH_NOT_QUEUED", "Only queued matches can start.");
+      const manualMatch = match.source === MatchSource.MANUAL;
       const playerIds = match.participants.map((participant: any) => participant.queuePlayerId);
       const activeOverlap = await tx.match.findFirst({
         where: {
@@ -4390,6 +4431,29 @@ api.post(
       });
       if (activeOverlap)
         throw conflict("MATCH_NOT_READY", "One or more players are still playing another match.");
+      if (manualMatch) {
+        const reservations = await tx.match.findMany({
+          where: {
+            queueMasterId,
+            status: MatchStatus.QUEUED,
+            participants: { some: { queuePlayerId: { in: playerIds } } },
+          },
+          select: { id: true, participants: { select: { queuePlayerId: true } } },
+          orderBy: [{ queuedAt: "asc" }, { id: "asc" }],
+        });
+        const firstReservationByPlayer = new Map<string, string>();
+        for (const reservation of reservations)
+          for (const participant of reservation.participants)
+            if (!firstReservationByPlayer.has(participant.queuePlayerId))
+              firstReservationByPlayer.set(participant.queuePlayerId, reservation.id);
+        if (
+          playerIds.some((playerId: string) => firstReservationByPlayer.get(playerId) !== match.id)
+        )
+          throw conflict(
+            "PLAYER_RESERVED",
+            "One or more players are reserved by an earlier queued matchup.",
+          );
+      }
       const players = await tx.queuePlayer.findMany({
         where: { queueMasterId, id: { in: playerIds } },
       });
@@ -4423,14 +4487,14 @@ api.post(
         startTeamB,
         currentSynergyTeams as any,
       );
-      if (match.matchmakingMode === MatchmakingMode.GUIDED)
+      if (!manualMatch && match.matchmakingMode === MatchmakingMode.GUIDED)
         validateGuidedMutation(startTeamA, startTeamB, startSynergyError);
-      else if (startSynergyError) throw conflict("SYNERGY_TEAM_LINEUP", startSynergyError);
+      else if (!manualMatch && startSynergyError)
+        throw conflict("SYNERGY_TEAM_LINEUP", startSynergyError);
       const autoCreateStart =
         Boolean(startExplanation?.autoCreate) && !startExplanation?.overrideToManual;
-      const startAdvisory = autoCreateStart
-        ? null
-        : lowSkillLoneFemaleAdvisory(startTeamA, startTeamB);
+      const startAdvisory =
+        manualMatch || autoCreateStart ? null : lowSkillLoneFemaleAdvisory(startTeamA, startTeamB);
       if (startAdvisory && body.playerPreferenceConfirmed !== true)
         throw conflict(
           "PLAYER_PREFERENCE_CONFIRMATION_REQUIRED",
@@ -4512,7 +4576,7 @@ api.post(
             );
         }
       }
-      assertPlayersRestEligible(players, settings.minimumRestMinutes);
+      if (!manualMatch) assertPlayersRestEligible(players, settings.minimumRestMinutes);
       const court = await tx.court.findFirst({
         where: {
           id: body.courtId,
@@ -4537,10 +4601,15 @@ api.post(
         where: {
           id: { in: playerIds },
           queueMasterId,
-          status: { in: [QueuePlayerStatus.WAITING, QueuePlayerStatus.QUEUED] },
+          status: {
+            in: manualMatch
+              ? [QueuePlayerStatus.WAITING, QueuePlayerStatus.QUEUED, QueuePlayerStatus.RESTING]
+              : [QueuePlayerStatus.WAITING, QueuePlayerStatus.QUEUED],
+          },
         },
         data: {
           status: QueuePlayerStatus.PLAYING,
+          ...(manualMatch ? { restStartedAt: null } : {}),
           currentMatchId: match.id,
           queueEnteredAt: null,
           version: { increment: 1 },
@@ -4736,8 +4805,8 @@ api.post(
     responseData(response, {
       ...completedView,
       notifications: undefeatedChallengeNotificationEvents(
-        beforeChallengePlayers.map(challengeInput),
-        afterChallengePlayers.map(challengeInput),
+        beforeChallengePlayers.map((player: any) => challengeInput(player)),
+        afterChallengePlayers.map((player: any) => challengeInput(player)),
       ),
     });
   }),
@@ -6235,8 +6304,8 @@ api.post(
     responseData(response, {
       ...matchView(result),
       notifications: undefeatedChallengeNotificationEvents(
-        beforeChallengePlayers.map(challengeInput),
-        afterChallengePlayers.map(challengeInput),
+        beforeChallengePlayers.map((player: any) => challengeInput(player)),
+        afterChallengePlayers.map((player: any) => challengeInput(player)),
       ),
     });
   }),
@@ -6344,8 +6413,8 @@ api.post(
     responseData(response, {
       ...matchView(result),
       notifications: undefeatedChallengeNotificationEvents(
-        beforeChallengePlayers.map(challengeInput),
-        afterChallengePlayers.map(challengeInput),
+        beforeChallengePlayers.map((player: any) => challengeInput(player)),
+        afterChallengePlayers.map((player: any) => challengeInput(player)),
       ),
     });
   }),
@@ -6817,6 +6886,8 @@ api.patch(
         originalTeamB.join(",") !== body.teamB.join(",");
       if (body.overrideToManual && !lineupChanged)
         throw badRequest("Manual conversion requires an edited lineup.");
+      const manualQueued =
+        match.status === MatchStatus.QUEUED && match.source === MatchSource.MANUAL;
       if (
         players.length !== ids.length ||
         players.some((player: any) =>
@@ -6825,6 +6896,7 @@ api.patch(
                 QueuePlayerStatus.WAITING,
                 QueuePlayerStatus.QUEUED,
                 QueuePlayerStatus.PLAYING,
+                ...(manualQueued ? [QueuePlayerStatus.RESTING] : []),
               ].includes(player.status)
             : originalIds.has(player.id)
               ? player.status !== QueuePlayerStatus.PLAYING
@@ -6879,7 +6951,7 @@ api.patch(
       );
       if (match.matchmakingMode === MatchmakingMode.GUIDED && !body.overrideToManual)
         validateGuidedMutation(teamAPlayers, teamBPlayers, synergyError);
-      else if (synergyError) throw conflict("SYNERGY_TEAM_LINEUP", synergyError);
+      else if (!manualQueued && synergyError) throw conflict("SYNERGY_TEAM_LINEUP", synergyError);
       else if (
         !body.overrideToManual &&
         match.source === MatchSource.AUTOMATIC &&
