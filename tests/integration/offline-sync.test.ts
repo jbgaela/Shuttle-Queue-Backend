@@ -8,6 +8,7 @@ import { prisma } from "../../src/lib/db.js";
 import { passwordHash } from "../../src/lib/auth.js";
 import { persistSyncSnapshot } from "../../src/lib/sync-persistence.js";
 import { withTransactionRetry } from "../../src/lib/db.js";
+import { trackingHash } from "../../src/lib/ranking-tracking.js";
 
 if (!process.env.DATABASE_URL?.startsWith("mongodb://mongo:27017/offline_sync?"))
   throw new Error("Integration tests require disposable Docker MongoDB.");
@@ -1151,4 +1152,134 @@ test("real MongoDB: legacy receipts survive later operations and cannot downgrad
   const denied = await call(client, "/sync/snapshot", body);
   assert.equal(denied.status, 409);
   assert.equal(denied.error.code, "SYNC_CLIENT_UPGRADE_REQUIRED");
+});
+
+test("real MongoDB: public ranking archives paginate, isolate owners, and clamp after revocation", async () => {
+  const archiveClient = clients[4];
+  const workspace = (await call(archiveClient, "/workspace")).data;
+  const currentStartedAt = new Date(workspace.startedAt);
+  await prisma.publicRankingVisit.deleteMany({
+    where: { link: { queueMasterId: archiveClient.id } },
+  });
+  await prisma.publicRankingLink.deleteMany({ where: { queueMasterId: archiveClient.id } });
+  await prisma.publicRankingPublication.deleteMany({
+    where: { queueMasterId: archiveClient.id },
+  });
+
+  const createPublication = async (
+    sessionStartedAt: Date,
+    options: { enabled?: boolean; revokedAt?: Date; issuedAt?: Date } = {},
+  ) => {
+    const publicToken = randomUUID();
+    const publication = await prisma.publicRankingPublication.create({
+      data: {
+        queueMasterId: archiveClient.id,
+        sessionStartedAt,
+        publicToken,
+        enabled: options.enabled ?? true,
+        revokedAt: options.revokedAt ?? null,
+        publishedAt: sessionStartedAt,
+      },
+    });
+    const link = await prisma.publicRankingLink.create({
+      data: {
+        publicationId: publication.id,
+        queueMasterId: archiveClient.id,
+        tokenHash: trackingHash(publicToken),
+        ...(options.issuedAt ? { issuedAt: options.issuedAt } : {}),
+        ...(options.revokedAt ? { revokedAt: options.revokedAt } : {}),
+      },
+    });
+    return { publication, link };
+  };
+
+  const archives = [];
+  for (let index = 0; index < 12; index += 1) {
+    archives.push(
+      await createPublication(new Date(currentStartedAt.getTime() - (index + 1) * 86_400_000)),
+    );
+  }
+  const current = await createPublication(currentStartedAt);
+  await createPublication(new Date(currentStartedAt.getTime() - 13 * 86_400_000), {
+    enabled: false,
+  });
+  const revoked = await createPublication(new Date(currentStartedAt.getTime() - 14 * 86_400_000), {
+    enabled: false,
+    revokedAt: new Date(),
+    issuedAt: new Date(Date.now() + 60_000),
+  });
+  const foreign = await prisma.publicRankingPublication.create({
+    data: {
+      queueMasterId: clients[0].id,
+      sessionStartedAt: archives[0].publication.sessionStartedAt,
+      publicToken: randomUUID(),
+    },
+  });
+
+  const first = await call(archiveClient, "/workspace/public-rankings/archives?page=1");
+  const second = await call(archiveClient, "/workspace/public-rankings/archives?page=2");
+  const third = await call(archiveClient, "/workspace/public-rankings/archives?page=3");
+  assert.equal(first.status, 200, JSON.stringify(first));
+  assert.equal(second.status, 200, JSON.stringify(second));
+  assert.equal(third.status, 200, JSON.stringify(third));
+  assert.deepEqual(
+    [first.data.items.length, second.data.items.length, third.data.items.length],
+    [5, 5, 2],
+  );
+  assert.deepEqual(
+    [...first.data.items, ...second.data.items, ...third.data.items].map(
+      (publication: any) => publication.id,
+    ),
+    archives.map(({ publication }) => publication.id),
+  );
+  assert.deepEqual([first.data.pagination.total, first.data.pagination.totalPages], [12, 3]);
+  assert.equal(first.data.items[0].trackingLinkId, archives[0].link.id);
+  assert.equal("finalSnapshot" in first.data.items[0], false);
+  assert.ok(!archives.some(({ publication }) => publication.id === foreign.id));
+
+  const invalidPage = await call(archiveClient, "/workspace/public-rankings/archives?page=0");
+  assert.equal(invalidPage.status, 422);
+  const invalidNumber = await call(archiveClient, "/workspace/public-rankings/archives?page=1.5");
+  assert.equal(invalidNumber.status, 422);
+
+  const currentOnly = await call(archiveClient, "/workspace/public-rankings?view=current");
+  assert.equal(currentOnly.status, 200, JSON.stringify(currentOnly));
+  assert.deepEqual(Object.keys(currentOnly.data), ["current"]);
+  assert.equal(currentOnly.data.current.id, current.publication.id);
+  const legacy = await call(archiveClient, "/workspace/public-rankings");
+  assert.equal(legacy.status, 200, JSON.stringify(legacy));
+  assert.equal(legacy.data.current.id, current.publication.id);
+  assert.equal(legacy.data.archives.length, 12);
+
+  const tracking = await call(archiveClient, "/workspace/public-rankings/tracking-links?limit=5");
+  assert.equal(tracking.status, 200, JSON.stringify(tracking));
+  assert.equal(tracking.data.items.length, 5);
+  assert.equal(tracking.data.totalCount, 15);
+  assert.equal(tracking.data.items[0].id, revoked.link.id);
+  assert.ok(tracking.data.items[0].revokedAt);
+
+  for (const publication of third.data.items) {
+    const revoke = await call(
+      archiveClient,
+      `/workspace/public-rankings/${publication.id}/revoke`,
+      { version: publication.version },
+      "POST",
+      { "if-match": `"${publication.version}"` },
+    );
+    assert.equal(revoke.status, 200, JSON.stringify(revoke));
+  }
+  const clamped = await call(archiveClient, "/workspace/public-rankings/archives?page=3");
+  assert.equal(clamped.status, 200, JSON.stringify(clamped));
+  assert.equal(clamped.data.pagination.page, 2);
+  assert.equal(clamped.data.pagination.total, 10);
+  assert.equal(clamped.data.items.length, 5);
+
+  await prisma.publicRankingPublication.updateMany({
+    where: { id: { in: archives.map(({ publication }) => publication.id) } },
+    data: { enabled: false, revokedAt: new Date() },
+  });
+  const empty = await call(archiveClient, "/workspace/public-rankings/archives?page=1");
+  assert.equal(empty.status, 200, JSON.stringify(empty));
+  assert.equal(empty.data.items.length, 0);
+  assert.deepEqual(empty.data.pagination, { page: 1, pageSize: 5, total: 0, totalPages: 1 });
 });

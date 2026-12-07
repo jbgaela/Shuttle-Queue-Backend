@@ -4972,6 +4972,27 @@ api.get(
   route(async (request, response) => {
     const queueMasterId = authUser(request).id;
     const workspace = await workspaceFor(request);
+    if (request.query.view === "current") {
+      const publication = await db.publicRankingPublication.findFirst({
+        where: {
+          queueMasterId,
+          sessionStartedAt: workspace.startedAt,
+          ...activePublicRankingWhere(),
+        },
+      });
+      if (!publication) {
+        responseData(response, { current: null });
+        return;
+      }
+      const trackingLink = await db.publicRankingLink.findFirst({
+        where: { tokenHash: trackingHash(publication.publicToken) },
+        select: { id: true },
+      });
+      responseData(response, {
+        current: publicPublicationView({ ...publication, trackingLinkId: trackingLink?.id }, true),
+      });
+      return;
+    }
     const publications = await db.publicRankingPublication.findMany({
       where: { queueMasterId, ...activePublicRankingWhere() },
       orderBy: { sessionStartedAt: "desc" },
@@ -4997,6 +5018,67 @@ api.get(
       archives: publications
         .filter((publication: any) => publication.id !== current?.id)
         .map((publication: any) => publicPublicationView(publication, true)),
+    });
+  }),
+);
+api.get(
+  "/workspace/public-rankings/archives",
+  requireAuth,
+  route(async (request, response) => {
+    const query = z
+      .object({ page: z.coerce.number().int().min(1).default(1) })
+      .safeParse(request.query);
+    if (!query.success) throw badRequest("Invalid archive page.");
+    const queueMasterId = authUser(request).id;
+    const workspace = await workspaceFor(request);
+    const where = {
+      queueMasterId,
+      ...activePublicRankingWhere(),
+      sessionStartedAt: { not: workspace.startedAt },
+    };
+    const total = await db.publicRankingPublication.count({ where });
+    const pageSize = 5;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(query.data.page, totalPages);
+    const publications = await db.publicRankingPublication.findMany({
+      where,
+      orderBy: { sessionStartedAt: "desc" },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+      select: {
+        id: true,
+        sessionStartedAt: true,
+        sessionEndedAt: true,
+        publicToken: true,
+        enabled: true,
+        publishedAt: true,
+        finalizedAt: true,
+        revokedAt: true,
+        version: true,
+      },
+    });
+    const trackingLinks = await db.publicRankingLink.findMany({
+      where: {
+        tokenHash: {
+          in: publications.map((publication: any) => trackingHash(publication.publicToken)),
+        },
+      },
+      select: { id: true, tokenHash: true },
+    });
+    const items = publications.map((publication: any) =>
+      publicPublicationView(
+        {
+          ...publication,
+          trackingLinkId: trackingLinks.find(
+            (link: any) => link.tokenHash === trackingHash(publication.publicToken),
+          )?.id,
+        },
+        true,
+      ),
+    );
+    responseData(response, {
+      items,
+      pagination: { page, pageSize, total, totalPages },
     });
   }),
 );
