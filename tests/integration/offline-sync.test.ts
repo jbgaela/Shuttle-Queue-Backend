@@ -1283,3 +1283,206 @@ test("real MongoDB: public ranking archives paginate, isolate owners, and clamp 
   assert.equal(empty.data.items.length, 0);
   assert.deepEqual(empty.data.pagination, { page: 1, pageSize: 5, total: 0, totalPages: 1 });
 });
+
+test("real MongoDB: manual matchups bypass advisories and rest while preserving reservations and court safety", async () => {
+  const username = "manual-matchup-" + randomUUID();
+  const account = await prisma.queueMaster.create({
+    data: {
+      username,
+      normalizedUsername: username,
+      passwordHash: await passwordHash(process.env.SYNC_TEST_PASSWORD!),
+      settings: { create: {} },
+    },
+  });
+  const loginResponse = await fetch(url + "/api/v2/auth/login", {
+    method: "POST",
+    headers: { origin: "http://localhost:3100", "content-type": "application/json" },
+    body: JSON.stringify({ username, password: process.env.SYNC_TEST_PASSWORD }),
+  });
+  const loginPayload: any = await loginResponse.json();
+  assert.equal(loginResponse.status, 200, JSON.stringify(loginPayload));
+  const client = {
+    id: account.id,
+    cookie: loginResponse.headers
+      .getSetCookie()
+      .map((cookie) => cookie.split(";")[0])
+      .join("; "),
+    csrf: loginPayload.data.csrfToken,
+  };
+  await prisma.queueMasterSettings.update({
+    where: { queueMasterId: client.id },
+    data: { minimumRestMinutes: 15 },
+  });
+  await call(client, "/workspace");
+
+  const queuePlayers: any[] = [];
+  for (let index = 0; index < 8; index += 1) {
+    const name = "Manual " + (index + 1);
+    const female = index === 0 || index === 4;
+    const profile = await prisma.player.create({
+      data: {
+        queueMasterId: client.id,
+        displayName: name,
+        normalizedName: name.toLowerCase(),
+        gender: female ? "FEMALE" : "MALE",
+        skillLevel: "BEGINNER",
+        skillWeight: 2,
+      },
+    });
+    const restedAt = new Date(Date.now() - 60_000);
+    const queued = await prisma.queuePlayer.create({
+      data: {
+        queueMasterId: client.id,
+        playerId: profile.id,
+        displayNameSnapshot: name,
+        normalizedNameSnapshot: name.toLowerCase(),
+        genderSnapshot: female ? "FEMALE" : "MALE",
+        skillLevelSnapshot: "BEGINNER",
+        skillWeightSnapshot: 2,
+        status: index < 2 ? "RESTING" : "WAITING",
+        checkedInAt: new Date(),
+        queueEnteredAt: new Date(),
+        ...(index < 2 ? { lastMatchEndedAt: restedAt, restStartedAt: new Date() } : {}),
+      },
+    });
+    queuePlayers.push(queued);
+  }
+  await prisma.synergyTeam.create({
+    data: {
+      queueMasterId: client.id,
+      queuePlayerIds: [queuePlayers[0].id, queuePlayers[1].id],
+    },
+  });
+  const courts = [];
+  for (let index = 0; index < 2; index += 1)
+    courts.push(
+      await prisma.court.create({
+        data: {
+          queueMasterId: client.id,
+          name: "Manual court " + (index + 1),
+          normalizedName: "manual court " + (index + 1),
+        },
+      }),
+    );
+
+  const firstLineup = {
+    teamA: [queuePlayers[0].id, queuePlayers[2].id],
+    teamB: [queuePlayers[1].id, queuePlayers[3].id],
+    courtId: courts[0].id,
+  };
+  const unconfigured = await call(client, "/matches", firstLineup, "POST");
+  assert.equal(unconfigured.status, 409);
+  assert.equal(unconfigured.error.code, "SCORING_SETUP_REQUIRED");
+
+  const workspace = (await call(client, "/workspace")).data;
+  const scoring = await call(client, "/workspace/scoring", { pointsToWin: 21 }, "PATCH", {
+    "if-match": String(workspace.version),
+  });
+  assert.equal(scoring.status, 200, JSON.stringify(scoring));
+
+  const started = await call(client, "/matches", firstLineup, "POST");
+  assert.equal(started.status, 201, JSON.stringify(started));
+  assert.equal(started.data.status, "IN_PROGRESS");
+  assert.equal(started.data.source, "MANUAL");
+  assert.equal(started.data.matchupAdvisory, null);
+  assert.equal(started.data.participants.length, 4);
+  for (const id of [queuePlayers[0].id, queuePlayers[1].id])
+    assert.equal(
+      (await prisma.queuePlayer.findUniqueOrThrow({ where: { id } })).restStartedAt,
+      null,
+    );
+
+  const queuedSingles = await call(
+    client,
+    "/matches",
+    { teamA: [queuePlayers[0].id], teamB: [queuePlayers[1].id] },
+    "POST",
+  );
+  assert.equal(queuedSingles.status, 201, JSON.stringify(queuedSingles));
+  assert.equal(queuedSingles.data.status, "QUEUED");
+  const blockedWhilePlaying = await call(
+    client,
+    "/matches/" + queuedSingles.data.id + "/start",
+    { courtId: courts[1].id },
+    "POST",
+  );
+  assert.equal(blockedWhilePlaying.status, 409);
+  assert.equal(blockedWhilePlaying.error.code, "MATCH_NOT_READY");
+
+  const completed = await call(
+    client,
+    "/matches/" + started.data.id + "/complete",
+    { games: [{ teamAScore: 21, teamBScore: 10 }] },
+    "POST",
+  );
+  assert.equal(completed.status, 200, JSON.stringify(completed));
+  const startedSingles = await call(
+    client,
+    "/matches/" + queuedSingles.data.id + "/start",
+    { courtId: courts[1].id },
+    "POST",
+  );
+  assert.equal(startedSingles.status, 200, JSON.stringify(startedSingles));
+  assert.equal(startedSingles.data.status, "IN_PROGRESS");
+  assert.equal(startedSingles.data.matchupAdvisory, null);
+  assert.equal(
+    (await prisma.queuePlayer.findUniqueOrThrow({ where: { id: queuePlayers[0].id } }))
+      .restStartedAt,
+    null,
+  );
+
+  const firstReservation = await call(
+    client,
+    "/matches",
+    { teamA: [queuePlayers[4].id], teamB: [queuePlayers[5].id] },
+    "POST",
+  );
+  const secondReservation = await call(
+    client,
+    "/matches",
+    { teamA: [queuePlayers[4].id], teamB: [queuePlayers[6].id] },
+    "POST",
+  );
+  assert.equal(firstReservation.status, 201, JSON.stringify(firstReservation));
+  assert.equal(secondReservation.status, 201, JSON.stringify(secondReservation));
+  const reservedStart = await call(
+    client,
+    "/matches/" + secondReservation.data.id + "/start",
+    { courtId: courts[0].id },
+    "POST",
+  );
+  assert.equal(reservedStart.status, 409);
+  assert.equal(reservedStart.error.code, "PLAYER_RESERVED");
+
+  const startedFirstReservation = await call(
+    client,
+    "/matches/" + firstReservation.data.id + "/start",
+    { courtId: courts[0].id },
+    "POST",
+  );
+  assert.equal(startedFirstReservation.status, 200, JSON.stringify(startedFirstReservation));
+  const blockedReservationWhilePlaying = await call(
+    client,
+    "/matches/" + secondReservation.data.id + "/start",
+    { courtId: courts[0].id },
+    "POST",
+  );
+  assert.equal(blockedReservationWhilePlaying.status, 409);
+  assert.equal(blockedReservationWhilePlaying.error.code, "MATCH_NOT_READY");
+
+  const completedReservation = await call(
+    client,
+    "/matches/" + firstReservation.data.id + "/complete",
+    { games: [{ teamAScore: 21, teamBScore: 10 }] },
+    "POST",
+  );
+  assert.equal(completedReservation.status, 200, JSON.stringify(completedReservation));
+  const startedNextReservation = await call(
+    client,
+    "/matches/" + secondReservation.data.id + "/start",
+    { courtId: courts[0].id },
+    "POST",
+  );
+  assert.equal(startedNextReservation.status, 200, JSON.stringify(startedNextReservation));
+  assert.equal(startedNextReservation.data.status, "IN_PROGRESS");
+});

@@ -28,6 +28,7 @@ try {
       "version-update",
       "ui-continuity",
       "ui-offline-controls",
+      "manual-matchup",
       "auto-create",
       "startup-sync-held",
       "resume-during-sync",
@@ -44,7 +45,7 @@ try {
           username,
           normalizedUsername: username,
           passwordHash: hash,
-          settings: { create: {} },
+          settings: { create: scenario === "manual-matchup" ? { minimumRestMinutes: 15 } : {} },
           workspace: { create: { scoringTarget: scenario === "scoring" ? null : 31 } },
           feeConfig: { create: { mode: "FIXED_PER_PLAYER", fixedAmountPerPlayerMinor: 5000 } },
         },
@@ -54,7 +55,7 @@ try {
         ? 100
         : scenario === "ui-offline-controls"
           ? 12
-          : scenario === "auto-create"
+          : scenario === "auto-create" || scenario === "manual-matchup"
             ? 8
             : 4;
       const playerIds = Array.from({ length: playerCount }, () => randomUUID());
@@ -65,7 +66,12 @@ try {
           queueMasterId: account.id,
           displayName: `Seed ${index + 1}`,
           normalizedName: `seed ${index + 1}`,
-          gender: scenario === "auto-create" && index % 2 === 0 ? "FEMALE" : "MALE",
+          gender:
+            scenario === "auto-create" && index % 2 === 0
+              ? "FEMALE"
+              : scenario === "manual-matchup" && [0, 4].includes(index)
+                ? "FEMALE"
+                : "MALE",
           skillLevel: "BEGINNER",
           skillWeight: 2,
         })),
@@ -77,10 +83,21 @@ try {
           playerId: playerIds[index]!,
           displayNameSnapshot: `Seed ${index + 1}`,
           normalizedNameSnapshot: `seed ${index + 1}`,
-          genderSnapshot: scenario === "auto-create" && index % 2 === 0 ? "FEMALE" : "MALE",
+          genderSnapshot:
+            scenario === "auto-create" && index % 2 === 0
+              ? "FEMALE"
+              : scenario === "manual-matchup" && [0, 4].includes(index)
+                ? "FEMALE"
+                : "MALE",
           skillLevelSnapshot: "BEGINNER",
           skillWeightSnapshot: 2,
-          status: "WAITING",
+          status: scenario === "manual-matchup" && index < 2 ? "RESTING" : "WAITING",
+          ...(scenario === "manual-matchup" && index < 2
+            ? {
+                lastMatchEndedAt: new Date(seededAt.getTime() - 60_000),
+                restStartedAt: new Date(seededAt.getTime() - 30_000),
+              }
+            : {}),
           checkedInAt: seededAt,
           queueEnteredAt:
             scenario === "auto-create"
@@ -108,7 +125,7 @@ try {
             queuePlayerIds: queueIds.slice(0, 2),
           },
         });
-      const courtCount = scenario.startsWith("load-") ? 10 : 1;
+      const courtCount = scenario.startsWith("load-") ? 10 : scenario === "manual-matchup" ? 2 : 1;
       const courtIds = Array.from({ length: courtCount }, () => randomUUID());
       await prisma.court.createMany({
         data: courtIds.map((id, index) => ({
