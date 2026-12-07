@@ -29,6 +29,8 @@ try {
       "ui-continuity",
       "ui-offline-controls",
       "auto-create",
+      "idle-rankings",
+      "idle-public",
       ...(browser === "chromium" ? ["sync-deadline"] : []),
       ...Array.from({ length: 20 }, (_, index) => `load-${String(index + 1).padStart(2, "0")}`),
     ]) {
@@ -113,6 +115,18 @@ try {
           normalizedName: `court ${index + 1}`,
         })),
       });
+      if (scenario === "idle-rankings" || scenario === "idle-public") {
+        const workspace = await prisma.queueWorkspace.findUniqueOrThrow({
+          where: { queueMasterId: account.id },
+        });
+        await prisma.publicRankingPublication.create({
+          data: {
+            queueMasterId: account.id,
+            sessionStartedAt: workspace.startedAt,
+            publicToken: randomUUID(),
+          },
+        });
+      }
       if (scenario.startsWith("load-")) {
         const matches = Array.from({ length: 500 }, (_, index) => {
           const matchId = randomUUID();

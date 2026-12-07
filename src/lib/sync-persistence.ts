@@ -7,6 +7,7 @@ import {
   seedSyncMetadata,
   stampSnapshotChanges,
   skillWeight,
+  validateScores,
   type CloudSnapshotV2,
   type SkillLevel,
   type SyncMetadata,
@@ -171,6 +172,194 @@ export type SyncUpload = {
   reviewedCloudRevision?: number;
   auditEvents: Array<Record<string, unknown>>;
 };
+
+export type ScoreRecovery = {
+  matchId: string;
+  localMatch: CloudSnapshotV2["matches"][number];
+  cloudMatch: CloudSnapshotV2["matches"][number];
+};
+
+export const queueActivityFingerprint = (snapshot: CloudSnapshotV2) => {
+  const normalize = (value: any, ignored: string[] = []): any => {
+    if (Array.isArray(value))
+      return value
+        .map((item) => normalize(item))
+        .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+    if (value && typeof value === "object")
+      return Object.fromEntries(
+        Object.keys(value)
+          .filter((key) => !ignored.includes(key))
+          .sort()
+          .map((key) => [key, normalize(value[key])]),
+      );
+    return value;
+  };
+  const strip = (value: Record<string, any>, ignored: string[]) => normalize(value, ignored);
+  return JSON.stringify(
+    normalize({
+      queuePlayers: snapshot.queuePlayers.map((row) =>
+        strip(row as any, [
+          "version",
+          "createdAt",
+          "updatedAt",
+          "matchesPlayed",
+          "wins",
+          "losses",
+          "pointsFor",
+          "pointsAgainst",
+          "lastMatchEndedAt",
+          "amountDueMinor",
+          "skillWeight",
+        ]),
+      ),
+      courts: snapshot.courts.map((row) =>
+        strip(row as any, ["version", "createdAt", "updatedAt"]),
+      ),
+      matches: snapshot.matches.map((row) =>
+        strip(row as any, ["version", "createdAt", "updatedAt"]),
+      ),
+      workspace: strip(snapshot.workspace as any, ["version", "createdAt", "updatedAt"]),
+      sessionRules: snapshot.settings
+        ? {
+            minimumRestMinutes: snapshot.settings.minimumRestMinutes,
+            lateArrivalGraceMinutes: snapshot.settings.lateArrivalGraceMinutes,
+            defaultLateArrivalCutoffTime: snapshot.settings.defaultLateArrivalCutoffTime,
+          }
+        : null,
+      feeConfig: snapshot.feeConfig
+        ? strip(snapshot.feeConfig as any, ["version", "createdAt", "updatedAt"])
+        : null,
+      synergyTeams: snapshot.synergyTeams?.map((row) =>
+        strip(row as any, ["version", "createdAt", "updatedAt"]),
+      ),
+    }),
+  );
+};
+
+function inactivityScoreRecovery(
+  workspace: CloudSnapshotV2["workspace"],
+  local: CloudSnapshotV2["matches"][number] | undefined,
+  cloud: CloudSnapshotV2["matches"][number] | undefined,
+  sameSession = true,
+) {
+  if (!local || local.status !== "COMPLETED")
+    return {
+      available: false,
+      reason: "This device has no completed offline score for this match.",
+    };
+  const revision = local.scoreRevisions.find((item) => item.id === local.currentRevisionId);
+  if (!local.completedAt || !revision?.games.length)
+    return {
+      available: false,
+      reason: "This device has no complete game scores saved for this match.",
+    };
+  if (
+    revision.matchId !== local.id ||
+    revision.games.some((game) => game.scoreRevisionId !== revision.id)
+  )
+    return { available: false, reason: "The saved score does not belong to this match." };
+  let validated: ReturnType<typeof validateScores>;
+  try {
+    validated = validateScores(
+      [...revision.games]
+        .sort((left, right) => left.gameNumber - right.gameNumber)
+        .map(({ teamAScore, teamBScore }) => ({ teamAScore, teamBScore })),
+      {
+        pointsToWin: local.pointsToWin,
+        winBy: local.winBy,
+        scoreCap: local.scoreCap,
+        bestOf: local.bestOf,
+      },
+    );
+  } catch {
+    return { available: false, reason: "The saved scores do not form a complete match result." };
+  }
+  const winner =
+    validated.filter((game) => game.winnerTeam === "A").length > validated.length / 2 ? "A" : "B";
+  if (winner !== revision.winnerTeam)
+    return { available: false, reason: "The saved result does not match its game scores." };
+  if (!cloud)
+    return {
+      available: false,
+      reason: "The match exists only on this device and has no server match to recover.",
+    };
+  if (!sameSession)
+    return {
+      available: false,
+      reason: "The queue was reset, so this score belongs to a different session.",
+    };
+  if (
+    !workspace.endedAt ||
+    cloud.status !== "CANCELLED" ||
+    cloud.cancellationReason !== "Session ended after inactivity"
+  )
+    return {
+      available: false,
+      reason: "The server did not cancel this match when it automatically ended the session.",
+    };
+  if (
+    local.participants.length !== cloud.participants.length ||
+    local.participants.some((participant) => {
+      const saved = cloud.participants.find((item) => item.id === participant.id);
+      return (
+        !saved ||
+        saved.queuePlayerId !== participant.queuePlayerId ||
+        saved.team !== participant.team ||
+        saved.teamSlot !== participant.teamSlot
+      );
+    })
+  )
+    return {
+      available: false,
+      reason: "The match lineup changed, so this offline score cannot be applied safely.",
+    };
+  if (
+    local.pointsToWin !== cloud.pointsToWin ||
+    local.winBy !== cloud.winBy ||
+    local.scoreCap !== cloud.scoreCap ||
+    local.bestOf !== cloud.bestOf
+  )
+    return {
+      available: false,
+      reason: "The saved scoring rules changed, so this offline score cannot be applied safely.",
+    };
+  return { available: true, reason: "Recover this completed score into the ended session." };
+}
+
+export async function markQueueActivity(
+  tx: SyncDatabase,
+  before: CloudSnapshotV2,
+  after: CloudSnapshotV2,
+) {
+  if (typeof tx.queueWorkspace?.updateMany !== "function") return;
+  if (after.workspace.endedAt) return;
+  const sessionReset = before.workspace.startedAt !== after.workspace.startedAt;
+  if (
+    !sessionReset &&
+    (before.workspace.endedAt ||
+      queueActivityFingerprint(before) === queueActivityFingerprint(after))
+  )
+    return;
+  const workspace = await tx.queueWorkspace.findUnique({
+    where: { queueMasterId: before.queueMasterId },
+  });
+  if (
+    !workspace ||
+    workspace.endedAt ||
+    workspace.startedAt.getTime() !== new Date(after.workspace.startedAt).getTime()
+  )
+    return;
+  const activityClaim = await tx.queueWorkspace.updateMany({
+    where: {
+      queueMasterId: before.queueMasterId,
+      startedAt: workspace.startedAt,
+      version: workspace.version,
+    },
+    data: { lastQueueActivityAt: new Date() },
+  });
+  if (activityClaim.count !== 1)
+    throw conflict("SESSION_CHANGED", "The queue changed before its activity could be recorded.");
+}
 
 const duplicateValues = (values: string[]) => {
   const seen = new Set<string>();
@@ -860,6 +1049,7 @@ const workspaceData = (workspace: CloudSnapshotV2["workspace"]) => ({
   scoringTarget: workspace.scoringTarget ?? null,
   startedAt: new Date(workspace.startedAt),
   endedAt: workspace.endedAt ? new Date(workspace.endedAt) : null,
+  ...(workspace.endReason !== undefined ? { endReason: workspace.endReason } : {}),
   lateArrivalCutoffAt: workspace.lateArrivalCutoffAt
     ? new Date(workspace.lateArrivalCutoffAt)
     : null,
@@ -1274,6 +1464,7 @@ export async function persistSyncSnapshot(
   readCurrent?: (
     tx: SyncDatabase,
   ) => Promise<{ snapshot: CloudSnapshotV2; metadata?: SyncMetadata }>,
+  recoverScore?: (tx: SyncDatabase, recovery: ScoreRecovery) => Promise<void>,
 ) {
   const state = await tx.accountSyncState.upsert({
     where: { queueMasterId },
@@ -1316,6 +1507,66 @@ export async function persistSyncSnapshot(
         "SYNC_REVIEW_STALE",
         "Cloud data changed during review. Sync again to review the latest changes.",
       );
+    const recoveryPlans: ScoreRecovery[] = [];
+    for (const [key, value] of Object.entries(upload.resolutions ?? {})) {
+      if (value.choice !== "local") continue;
+      const match = /^matches\/([^/]+)\/\$record$/.exec(key);
+      if (!match) continue;
+      const localMatch = upload.snapshot.matches.find((item) => item.id === match[1]);
+      const cloudMatch = current.snapshot.matches.find((item) => item.id === match[1]);
+      if (
+        localMatch?.status === "COMPLETED" &&
+        cloudMatch?.status === "CANCELLED" &&
+        cloudMatch.cancellationReason === "Session ended after inactivity"
+      )
+        throw conflict(
+          "SCORE_RECOVERY_REQUIRES_REVIEW",
+          "Choose Recover score to apply this offline result to final rankings.",
+        );
+      if (
+        localMatch &&
+        cloudMatch?.status === "CANCELLED" &&
+        cloudMatch.cancellationReason === "Session ended after inactivity"
+      )
+        throw conflict(
+          "SESSION_ENDED_MATCH_CANNOT_REOPEN",
+          "This match was cancelled when the session ended and cannot be reopened through Keep local.",
+        );
+    }
+    const recoveryChoices = Object.entries(upload.resolutions ?? {}).filter(
+      ([, value]) => value.choice === "recover-score",
+    );
+    if (recoveryChoices.length) {
+      if (
+        upload.sessionReset ||
+        upload.snapshot.workspace.startedAt !== current.snapshot.workspace.startedAt ||
+        !recoverScore
+      )
+        throw conflict(
+          "SCORE_RECOVERY_NOT_ALLOWED",
+          "This offline score belongs to a different queue session and cannot be recovered.",
+        );
+      for (const [key] of recoveryChoices) {
+        const match = /^matches\/([^/]+)\/\$record$/.exec(key);
+        if (!match)
+          throw conflict(
+            "SCORE_RECOVERY_NOT_ALLOWED",
+            "Choose Recover score only for an offline match result.",
+          );
+        const matchId = match[1]!;
+        const localMatch = upload.snapshot.matches.find((item) => item.id === matchId);
+        const cloudMatch = current.snapshot.matches.find((item) => item.id === matchId);
+        const eligibility = inactivityScoreRecovery(
+          current.snapshot.workspace,
+          localMatch,
+          cloudMatch,
+          upload.snapshot.workspace.startedAt === current.snapshot.workspace.startedAt,
+        );
+        if (!eligibility.available || !localMatch || !cloudMatch)
+          throw conflict("SCORE_RECOVERY_NOT_ALLOWED", eligibility.reason);
+        recoveryPlans.push({ matchId, localMatch, cloudMatch });
+      }
+    }
     const review = readCurrent
       ? upload.sessionReset
         ? reviewSessionResetSnapshots(
@@ -1333,6 +1584,55 @@ export async function persistSyncSnapshot(
             upload.resolutions,
           )
       : { snapshot: upload.snapshot, conflicts: [] };
+    if (
+      current.snapshot.workspace.endedAt &&
+      current.snapshot.workspace.startedAt === upload.snapshot.workspace.startedAt
+    ) {
+      for (const localMatch of upload.snapshot.matches) {
+        if (
+          localMatch.status !== "COMPLETED" ||
+          current.snapshot.matches.some((match) => match.id === localMatch.id) ||
+          review.conflicts.some(
+            (item) => item.collection === "matches" && item.id === localMatch.id,
+          )
+        )
+          continue;
+        const key = `matches/${localMatch.id}/$record`;
+        if (upload.resolutions?.[key]?.choice === "local")
+          throw conflict(
+            "SCORE_RECOVERY_NOT_ALLOWED",
+            "This match exists only on this device and cannot be added to an ended session.",
+          );
+        if (upload.resolutions?.[key]?.choice !== "cloud")
+          review.conflicts.push({
+            key,
+            collection: "matches",
+            id: localMatch.id,
+            field: "$record",
+            local: localMatch,
+            cloud: null,
+            kind: "edit",
+            scoreRecovery: inactivityScoreRecovery(
+              current.snapshot.workspace,
+              localMatch,
+              undefined,
+              true,
+            ),
+          });
+      }
+    }
+    for (const item of review.conflicts) {
+      if (item.collection !== "matches" || item.field !== "$record") continue;
+      const localMatch = upload.snapshot.matches.find((match) => match.id === item.id);
+      if (localMatch?.status !== "COMPLETED") continue;
+      const cloudMatch = current.snapshot.matches.find((match) => match.id === item.id);
+      item.scoreRecovery = inactivityScoreRecovery(
+        current.snapshot.workspace,
+        localMatch,
+        cloudMatch,
+        upload.snapshot.workspace.startedAt === current.snapshot.workspace.startedAt,
+      );
+    }
     if (review.conflicts.length)
       throw conflict(
         "SYNC_REVIEW_REQUIRED",
@@ -1354,6 +1654,37 @@ export async function persistSyncSnapshot(
       state.cloudRevision + 1,
     );
     const merged = mergeSyncSnapshots(review.snapshot, review.snapshot, metadata, metadata);
+    if (recoveryPlans.length) {
+      merged.snapshot.workspace = current.snapshot.workspace;
+      const currentQueuePlayers = new Map(
+        current.snapshot.queuePlayers.map((player) => [player.id, player]),
+      );
+      merged.snapshot.queuePlayers = merged.snapshot.queuePlayers.map((player) => {
+        const currentPlayer = currentQueuePlayers.get(player.id);
+        return currentPlayer
+          ? {
+              ...player,
+              status: currentPlayer.status,
+              checkedInAt: currentPlayer.checkedInAt,
+              checkedOutAt: currentPlayer.checkedOutAt,
+              queueEnteredAt: currentPlayer.queueEnteredAt,
+              currentMatchId: currentPlayer.currentMatchId,
+            }
+          : player;
+      });
+      const currentCourts = new Map(current.snapshot.courts.map((court) => [court.id, court]));
+      merged.snapshot.courts = merged.snapshot.courts.map((court) => {
+        const currentCourt = currentCourts.get(court.id);
+        return currentCourt
+          ? {
+              ...court,
+              status: currentCourt.status,
+              currentMatchId: currentCourt.currentMatchId,
+            }
+          : court;
+      });
+      merged.snapshot.feeConfig = current.snapshot.feeConfig;
+    }
     protectSessionScoring(merged.snapshot, current.snapshot);
     validateSyncSnapshot(merged.snapshot);
     await assertStableNaturalKeys(tx, queueMasterId, merged.snapshot, current.snapshot);
@@ -1418,15 +1749,20 @@ export async function persistSyncSnapshot(
       upload.operationId,
       readCurrent ? current.snapshot : undefined,
     );
-    if (!sessionChanged && merged.snapshot.workspace.endedAt)
-      await refreshFinalizedPublicRankingFromSnapshot(
-        tx,
-        queueMasterId,
-        mergedStartedAt,
-        merged.snapshot,
-      );
+    for (const recovery of recoveryPlans) {
+      if (!recoverScore)
+        throw conflict("SCORE_RECOVERY_NOT_ALLOWED", "Score recovery is unavailable.");
+      await recoverScore(tx, recovery);
+    }
+    await markQueueActivity(tx, current.snapshot, merged.snapshot);
+    if (sessionChanged)
+      await tx.queueWorkspace.updateMany({
+        where: { queueMasterId, startedAt: new Date(mergedStartedAt) },
+        data: { endReason: null },
+      });
     const persisted =
-      readCurrent && (sessionChanged || Boolean(merged.snapshot.workspace.endedAt))
+      readCurrent &&
+      (sessionChanged || Boolean(merged.snapshot.workspace.endedAt) || recoveryPlans.length > 0)
         ? await readCurrent(tx)
         : {
             snapshot: {
@@ -1434,6 +1770,13 @@ export async function persistSyncSnapshot(
               audits: [...merged.snapshot.audits, ...insertedAuditRows],
             },
           };
+    if (!sessionChanged && merged.snapshot.workspace.endedAt && recoveryPlans.length === 0)
+      await refreshFinalizedPublicRankingFromSnapshot(
+        tx,
+        queueMasterId,
+        mergedStartedAt,
+        persisted.snapshot,
+      );
     const persistedMetadata = stampSnapshotChanges(
       merged.snapshot,
       persisted.snapshot,
@@ -1523,6 +1866,12 @@ export async function persistSyncSnapshot(
     upload.operationId,
     readCurrent ? current.snapshot : undefined,
   );
+  await markQueueActivity(tx, current.snapshot, upload.snapshot);
+  if (sessionChanged)
+    await tx.queueWorkspace.updateMany({
+      where: { queueMasterId, startedAt: new Date(upload.snapshot.workspace.startedAt) },
+      data: { endReason: null },
+    });
   if (!sessionChanged && upload.snapshot.workspace.endedAt)
     await refreshFinalizedPublicRankingFromSnapshot(
       tx,

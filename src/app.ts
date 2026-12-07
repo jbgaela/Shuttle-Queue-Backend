@@ -76,7 +76,7 @@ import {
 } from "./lib/matchmaking.js";
 import { validateScores, type ScoreInput } from "./lib/score.js";
 import { normalizeQueuePlayerSnapshotFields, snapshotQueueSummaries } from "./lib/sync-snapshot.js";
-import { persistSyncSnapshot, type SyncUpload } from "./lib/sync-persistence.js";
+import { markQueueActivity, persistSyncSnapshot, type SyncUpload } from "./lib/sync-persistence.js";
 import {
   clearLoginFailures,
   clearSessionCookie,
@@ -115,6 +115,7 @@ import {
   markSyncUploadBodyParsed,
   releaseSyncUploadAdmission,
 } from "./lib/sync-upload-admission.js";
+import { idleQueueCutoff, isQueueIdle } from "./lib/idle-session-expiry.js";
 
 const logger = pino({
   level: config.logLevel,
@@ -226,6 +227,7 @@ const cloudSnapshotSchema = z.strictObject({
     scoringTarget: z.number().int().min(1).max(99).nullable().optional(),
     startedAt: z.string().datetime(),
     endedAt: z.string().datetime().nullable().optional(),
+    endReason: z.enum(["IDLE", "MANUAL"]).nullable().optional(),
     lateArrivalCutoffAt: z.string().datetime().nullable(),
     matchmakingAlgorithm: z.string(),
     matchmakingRevision: z.number().int(),
@@ -492,16 +494,24 @@ const errorHandler: ErrorRequestHandler = (error, _request, response, next) => {
 const route =
   (handler: (request: Request, response: Response) => Promise<void>): RequestHandler =>
   (request, response, next) => {
+    const apiPath = new URL(request.originalUrl, "http://localhost").pathname
+      .replace(/^\/api\/v2(?=\/|$)/, "")
+      .replace(/^$/, "/");
     const mutation =
       !["GET", "HEAD", "OPTIONS"].includes(request.method) &&
-      /^\/(players|queue|courts|matches|settings|workspace|fees|payments)(?:\/|$)/.test(
-        request.path,
-      ) &&
+      /^\/(players|queue|courts|matches|settings|workspace|fees|payments)(?:\/|$)/.test(apiPath) &&
       Boolean((request as AuthenticatedRequest).auth);
+    const requiresActiveQueue =
+      /^\/(queue|courts|fees)(?:\/|$)/.test(apiPath) ||
+      (/^\/matches(?:\/|$)/.test(apiPath) &&
+        !/^\/matches\/[^/]+\/(?:correct|correct-participants)$/.test(apiPath)) ||
+      (/^\/workspace(?:\/|$)/.test(apiPath) &&
+        !["/workspace/end", "/workspace/start-fresh", "/workspace/public-rankings"].includes(
+          apiPath,
+        ));
     const execute = async () => {
       const syncRead =
-        request.method === "GET" &&
-        /^\/sync\/(snapshot|status|snapshot-legacy)$/.test(request.path);
+        request.method === "GET" && /^\/sync\/(snapshot|status|snapshot-legacy)$/.test(apiPath);
       if (!mutation && !syncRead) {
         await handler(request, response);
         return;
@@ -525,12 +535,24 @@ const route =
               create: { queueMasterId },
               update: {},
             });
+            if (requiresActiveQueue) {
+              const workspace = await tx.queueWorkspace.findUnique({
+                where: { queueMasterId },
+                select: { endedAt: true },
+              });
+              if (workspace?.endedAt)
+                throw conflict("SESSION_ENDED", "This queue session has already ended.");
+            }
             await handler(request, response);
             const after = await snapshotWithSynergyTeams(
               await snapshotWithMatchSnapshots(await buildSnapshot(queueMasterId, tx)),
               tx,
             );
             if (snapshotChecksum(before) !== snapshotChecksum(after)) {
+              const queueChange =
+                /^\/(players|queue|courts|matches|workspace|fees|settings)(?:\/|$)/.test(apiPath) &&
+                apiPath !== "/workspace/end";
+              if (queueChange) await markQueueActivity(tx, before, after);
               await tx.accountSyncState.update({
                 where: { id: state.id },
                 data: {
@@ -870,7 +892,7 @@ api.put("/sync/snapshot", requireSyncAuth, requireMutationOrigin, (request, resp
           .record(
             z.string(),
             z.object({
-              choice: z.enum(["local", "cloud", "rename"]),
+              choice: z.enum(["local", "cloud", "rename", "recover-score"]),
               name: z.string().trim().min(1).max(80).optional(),
             }),
           )
@@ -926,6 +948,80 @@ api.put("/sync/snapshot", requireSyncAuth, requireMutationOrigin, (request, resp
               snapshot: currentSnapshot,
               metadata: currentState?.mergeMetadata as any,
             };
+          },
+          async (tx, recovery) => {
+            const revision =
+              recovery.localMatch.scoreRevisions.find(
+                (item) => item.id === recovery.localMatch.currentRevisionId,
+              ) ??
+              [...recovery.localMatch.scoreRevisions].sort(
+                (left, right) => right.revisionNumber - left.revisionNumber,
+              )[0];
+            if (!revision || !recovery.localMatch.completedAt)
+              throw conflict(
+                "SCORE_RECOVERY_NOT_ALLOWED",
+                "The offline score is incomplete and cannot be recovered.",
+              );
+            const currentMatch = await tx.match.findFirst({
+              where: { id: recovery.matchId, queueMasterId },
+            });
+            if (!currentMatch)
+              throw notFound("The cancelled match no longer exists in this queue.");
+            const validated = validateScores(
+              revision.games.map((game) => ({
+                teamAScore: game.teamAScore,
+                teamBScore: game.teamBScore,
+              })),
+              scoreSettings(currentMatch),
+            );
+            const winnerTeam =
+              validated.filter((game) => game.winnerTeam === TeamSide.A).length >
+              validated.length / 2
+                ? TeamSide.A
+                : TeamSide.B;
+            if (winnerTeam !== revision.winnerTeam)
+              throw conflict(
+                "SCORE_RECOVERY_NOT_ALLOWED",
+                "The offline score does not match its saved result.",
+              );
+            await tx.match.update({
+              where: { id: recovery.matchId },
+              data: {
+                courtId: recovery.cloudMatch.courtId ?? null,
+                courtIdSnapshot: recovery.cloudMatch.courtIdSnapshot ?? null,
+                courtNameSnapshot: recovery.cloudMatch.courtNameSnapshot ?? null,
+                status: MatchStatus.COMPLETED,
+                source: recovery.cloudMatch.source,
+                matchmakingMode: recovery.cloudMatch.matchmakingMode ?? null,
+                algorithmVersion: recovery.cloudMatch.algorithmVersion ?? null,
+                suggestionKey: recovery.cloudMatch.suggestionKey ?? null,
+                suggestionExplanation: recovery.cloudMatch.suggestionExplanation as any,
+                pointsToWin: recovery.cloudMatch.pointsToWin,
+                winBy: recovery.cloudMatch.winBy,
+                scoreCap: recovery.cloudMatch.scoreCap,
+                bestOf: recovery.cloudMatch.bestOf,
+                queuedAt: new Date(recovery.cloudMatch.queuedAt),
+                startedAt: recovery.cloudMatch.startedAt
+                  ? new Date(recovery.cloudMatch.startedAt)
+                  : null,
+                completedAt: new Date(recovery.localMatch.completedAt),
+                cancelledAt: null,
+                cancellationReason: null,
+                winnerTeam,
+                currentRevisionId: revision.id,
+                version: { increment: 1 },
+              },
+            });
+            await rebuildCompletedMatchStats(tx, queueMasterId);
+            await tx.auditLog.create({
+              data: auditLogData(queueMasterId, `offline:${body.operationId}:score-recovery`, {
+                action: "MATCH_SCORE_RECOVERED_AFTER_IDLE_END",
+                entityType: "MATCH",
+                entityId: recovery.matchId,
+                reason: "Queue Master recovered a score recorded offline after inactivity ending",
+                after: { winnerTeam, scoreRevisionId: revision.id, games: validated },
+              }),
+            });
           },
         ),
       { maxWait: 10_000, timeout: 30_000 },
@@ -1576,6 +1672,7 @@ function workspaceView(workspace: any, settings: any, counts: any, feeConfig?: a
   return {
     startedAt: workspace.startedAt,
     endedAt: workspace.endedAt,
+    endReason: workspace.endReason ?? null,
     status: workspace.endedAt ? "ENDED" : "ACTIVE",
     lateArrivalCutoffAt: workspace.lateArrivalCutoffAt,
     matchmakingAlgorithm: workspace.matchmakingAlgorithm,
@@ -2273,6 +2370,7 @@ api.post(
           startedAt: resetAt,
           scoringTarget: body.pointsToWin ?? null,
           endedAt: null,
+          endReason: null,
           lateArrivalCutoffAt: null,
           matchmakingRevision: { increment: 1 },
           version: { increment: 1 },
@@ -2759,7 +2857,11 @@ api.post(
         ),
       ),
     );
-    responseData(response, rows.map(queuePlayerView), 201);
+    responseData(
+      response,
+      rows.map((row: any) => queuePlayerView(row)),
+      201,
+    );
   }),
 );
 async function assertSynergyTeamMembersAvailable(
@@ -5395,6 +5497,7 @@ async function buildSnapshot(queueMasterId: string, database = db): Promise<Clou
       scoringTarget: workspace.scoringTarget ?? null,
       startedAt: workspace.startedAt.toISOString(),
       endedAt: workspace.endedAt?.toISOString() ?? null,
+      endReason: workspace.endReason ?? null,
       lateArrivalCutoffAt: workspace.lateArrivalCutoffAt?.toISOString() ?? null,
       matchmakingAlgorithm: workspace.matchmakingAlgorithm,
       matchmakingRevision: workspace.matchmakingRevision,
@@ -6290,6 +6393,244 @@ async function rebuildCompletedMatchStats(tx: any, queueMasterId: string) {
       });
   }
 }
+async function finishQueueSession(
+  tx: any,
+  queueMasterId: string,
+  workspace: any,
+  endedAt: Date,
+  settings: any,
+  reason: string,
+  cancelPlayingMatches: boolean,
+  request?: Request,
+) {
+  if (workspace.endedAt) throw conflict("SESSION_ENDED", "This queue session has already ended.");
+  await finalizePublicRankingPublication(tx, queueMasterId, workspace, endedAt);
+  const matches = await tx.match.findMany({
+    where: {
+      queueMasterId,
+      status: {
+        in: cancelPlayingMatches
+          ? [MatchStatus.QUEUED, MatchStatus.IN_PROGRESS]
+          : [MatchStatus.QUEUED],
+      },
+    },
+    select: { id: true, courtId: true, participants: { select: { queuePlayerId: true } } },
+  });
+  if (matches.length) {
+    await tx.match.updateMany({
+      where: {
+        queueMasterId,
+        status: {
+          in: cancelPlayingMatches
+            ? [MatchStatus.QUEUED, MatchStatus.IN_PROGRESS]
+            : [MatchStatus.QUEUED],
+        },
+      },
+      data: {
+        status: MatchStatus.CANCELLED,
+        cancelledAt: endedAt,
+        cancellationReason: cancelPlayingMatches ? "Session ended after inactivity" : reason,
+        version: { increment: 1 },
+      },
+    });
+    if (cancelPlayingMatches)
+      await tx.court.updateMany({
+        where: {
+          queueMasterId,
+          currentMatchId: { in: matches.map((match: any) => match.id) },
+        },
+        data: {
+          status: CourtStatus.AVAILABLE,
+          currentMatchId: null,
+          version: { increment: 1 },
+        },
+      });
+    const affected = Array.from(
+      new Set<string>(
+        matches.flatMap((match: any) =>
+          match.participants.map((participant: any) => String(participant.queuePlayerId)),
+        ),
+      ),
+    );
+    await reconcileQueuePlayers(tx, queueMasterId, affected, endedAt);
+  }
+  const checkedInPlayers = await tx.queuePlayer.count({
+    where: { queueMasterId, checkedInAt: { not: null } },
+  });
+  await tx.queuePlayer.updateMany({
+    where: {
+      queueMasterId,
+      checkedInAt: { not: null },
+      status: { not: QueuePlayerStatus.CHECKED_OUT },
+    },
+    data: {
+      status: QueuePlayerStatus.CHECKED_OUT,
+      checkedOutAt: endedAt,
+      queueEnteredAt: null,
+      currentMatchId: null,
+      version: { increment: 1 },
+    },
+  });
+  const roster = await tx.queuePlayer.findMany({
+    where: { queueMasterId },
+    select: { id: true, matchesPlayed: true },
+  });
+  const currentConfig = await tx.queueFeeConfig.findUnique({ where: { queueMasterId } });
+  const mode = currentConfig?.mode ?? settings?.defaultFeeMode ?? FeeMode.FIXED_PER_PLAYER;
+  const expectedCost = currentConfig?.expectedQueueCostMinor ?? 0;
+  const noShowPenaltyMinor = currentConfig?.noShowPenaltyMinor ?? settings?.noShowPenaltyMinor ?? 0;
+  const feeConfig = {
+    mode,
+    fixedAmountPerPlayerMinor:
+      mode === FeeMode.FIXED_PER_PLAYER
+        ? (currentConfig?.fixedAmountPerPlayerMinor ?? settings?.defaultFixedFeeMinor ?? 0)
+        : null,
+    expectedQueueCostMinor: expectedCost,
+    noShowPenaltyMinor,
+  };
+  const allocations = allocateFinalFeeAmounts(feeConfig, roster);
+  await Promise.all(
+    roster.map((player: any) =>
+      tx.queuePlayer.update({
+        where: { id: player.id },
+        data: { amountDueMinor: allocations.get(player.id) ?? 0, version: { increment: 1 } },
+      }),
+    ),
+  );
+  await tx.queueFeeConfig.upsert({
+    where: { queueMasterId },
+    create: {
+      queueMasterId,
+      mode,
+      currencyCode: settings?.currencyCode ?? "PHP",
+      fixedAmountPerPlayerMinor: feeConfig.fixedAmountPerPlayerMinor,
+      expectedQueueCostMinor: expectedCost,
+      noShowPenaltyMinor,
+      frozenAt: endedAt,
+    },
+    update: { noShowPenaltyMinor, frozenAt: endedAt, version: { increment: 1 } },
+  });
+  const claim = await tx.queueWorkspace.updateMany({
+    where: {
+      queueMasterId,
+      startedAt: workspace.startedAt,
+      version: workspace.version,
+    },
+    data: {
+      endedAt,
+      endReason: cancelPlayingMatches ? "IDLE" : "MANUAL",
+      matchmakingRevision: { increment: 1 },
+      version: { increment: 1 },
+    },
+  });
+  if (claim.count !== 1)
+    throw conflict("SESSION_CHANGED", "The queue session changed before it could be ended.");
+  const noShowCount = roster.filter((player: any) => player.matchesPlayed === 0).length;
+  const auditValues = {
+    action: cancelPlayingMatches ? "SESSION_AUTO_ENDED_IDLE" : "SESSION_ENDED",
+    entityType: "WORKSPACE",
+    entityId: queueMasterId,
+    reason,
+    after: {
+      endedAt,
+      cancelledMatches: matches.length,
+      checkedInPlayers,
+      rosteredPlayers: roster.length,
+      noShowCount,
+      noShowPenaltyMinor,
+      noShowChargesMinor: noShowCount * noShowPenaltyMinor,
+    },
+  };
+  if (request) await audit(tx, request, auditValues);
+  else
+    await tx.auditLog.create({
+      data: auditLogData(
+        queueMasterId,
+        `system:idle-session:${workspace.startedAt.getTime()}`,
+        auditValues,
+      ),
+    });
+  return tx.queueWorkspace.findUnique({ where: { queueMasterId } });
+}
+
+export async function sweepIdleQueueSessions(
+  now = new Date(),
+  enabled = config.autoEndIdleSessions,
+) {
+  if (!enabled) return 0;
+  const idleBefore = idleQueueCutoff(now);
+  const candidates = await db.queueWorkspace.findMany({
+    where: {
+      lastQueueActivityAt: { lte: idleBefore },
+      OR: [{ endedAt: null }, { endedAt: { isSet: false } }],
+    },
+    orderBy: { lastQueueActivityAt: "asc" },
+    take: 50,
+    select: { queueMasterId: true, startedAt: true, lastQueueActivityAt: true },
+  });
+  let endedCount = 0;
+  for (const candidate of candidates) {
+    const ended = await withTransactionRetry(async (tx) => {
+      const workspace = await tx.queueWorkspace.findUnique({
+        where: { queueMasterId: candidate.queueMasterId },
+      });
+      if (
+        !workspace ||
+        workspace.endedAt ||
+        workspace.startedAt.getTime() !== candidate.startedAt.getTime() ||
+        !isQueueIdle(workspace.lastQueueActivityAt, now)
+      )
+        return false;
+      const before = await snapshotWithSynergyTeams(
+        await snapshotWithMatchSnapshots(await buildSnapshot(candidate.queueMasterId, tx)),
+        tx,
+      );
+      const settings = await tx.queueMasterSettings.findUnique({
+        where: { queueMasterId: candidate.queueMasterId },
+      });
+      await finishQueueSession(
+        tx,
+        candidate.queueMasterId,
+        workspace,
+        now,
+        settings,
+        "Automatically ended after two hours without queue activity",
+        true,
+      );
+      const state = await tx.accountSyncState.upsert({
+        where: { queueMasterId: candidate.queueMasterId },
+        create: { queueMasterId: candidate.queueMasterId, schemaVersion: 3 },
+        update: {},
+      });
+      const after = await snapshotWithSynergyTeams(
+        await snapshotWithMatchSnapshots(await buildSnapshot(candidate.queueMasterId, tx)),
+        tx,
+      );
+      const syncClaim = await tx.accountSyncState.updateMany({
+        where: { id: state.id, version: state.version },
+        data: {
+          cloudRevision: { increment: 1 },
+          version: { increment: 1 },
+          lastSyncedAt: now,
+          mergeMetadata: stampSnapshotChanges(
+            before,
+            after,
+            state.mergeMetadata as any,
+            "cloud",
+            now.toISOString(),
+            state.cloudRevision + 1,
+          ) as any,
+        },
+      });
+      if (syncClaim.count !== 1)
+        throw conflict("SYNC_CLOUD_CHANGED", "The queue changed while it was being ended.");
+      return true;
+    });
+    if (ended) endedCount += 1;
+  }
+  return endedCount;
+}
+
 api.post(
   "/workspace/end",
   requireAuth,
@@ -6310,109 +6651,16 @@ api.post(
           "MATCHES_IN_PROGRESS",
           "Finish or discard every playing match before ending the session.",
         );
-      const endedAt = new Date();
-      await finalizePublicRankingPublication(tx, queueMasterId, workspace, endedAt);
-      const queued = await tx.match.findMany({
-        where: { queueMasterId, status: MatchStatus.QUEUED },
-        select: { id: true, participants: { select: { queuePlayerId: true } } },
-      });
-      if (queued.length) {
-        await tx.match.updateMany({
-          where: { queueMasterId, status: MatchStatus.QUEUED },
-          data: {
-            status: MatchStatus.CANCELLED,
-            cancelledAt: endedAt,
-            cancellationReason: "Session ended",
-            version: { increment: 1 },
-          },
-        });
-        const affected = [
-          ...new Set(
-            queued.flatMap((match: any) =>
-              match.participants.map((participant: any) => participant.queuePlayerId),
-            ),
-          ),
-        ];
-        await reconcileQueuePlayers(tx, queueMasterId, affected, endedAt);
-      }
-      const checkedInPlayers = await tx.queuePlayer.count({
-        where: { queueMasterId, checkedInAt: { not: null } },
-      });
-      await tx.queuePlayer.updateMany({
-        where: {
-          queueMasterId,
-          checkedInAt: { not: null },
-          status: { not: QueuePlayerStatus.CHECKED_OUT },
-        },
-        data: {
-          status: QueuePlayerStatus.CHECKED_OUT,
-          checkedOutAt: endedAt,
-          queueEnteredAt: null,
-          currentMatchId: null,
-          version: { increment: 1 },
-        },
-      });
-      const roster = await tx.queuePlayer.findMany({
-        where: { queueMasterId },
-        select: { id: true, matchesPlayed: true },
-      });
-      const currentConfig = await tx.queueFeeConfig.findUnique({ where: { queueMasterId } });
-      const mode = currentConfig?.mode ?? settings?.defaultFeeMode ?? FeeMode.FIXED_PER_PLAYER;
-      const expectedCost = currentConfig?.expectedQueueCostMinor ?? 0;
-      const noShowPenaltyMinor =
-        currentConfig?.noShowPenaltyMinor ?? settings?.noShowPenaltyMinor ?? 0;
-      const feeConfig = {
-        mode,
-        fixedAmountPerPlayerMinor:
-          mode === FeeMode.FIXED_PER_PLAYER
-            ? (currentConfig?.fixedAmountPerPlayerMinor ?? settings?.defaultFixedFeeMinor ?? 0)
-            : null,
-        expectedQueueCostMinor: expectedCost,
-        noShowPenaltyMinor,
-      };
-      const allocations = allocateFinalFeeAmounts(feeConfig, roster);
-      await Promise.all(
-        roster.map((player: any) =>
-          tx.queuePlayer.update({
-            where: { id: player.id },
-            data: { amountDueMinor: allocations.get(player.id) ?? 0, version: { increment: 1 } },
-          }),
-        ),
+      return finishQueueSession(
+        tx,
+        queueMasterId,
+        workspace,
+        new Date(),
+        settings,
+        "Queue Master ended the session",
+        false,
+        request,
       );
-      await tx.queueFeeConfig.upsert({
-        where: { queueMasterId },
-        create: {
-          queueMasterId,
-          mode,
-          currencyCode: settings?.currencyCode ?? "PHP",
-          fixedAmountPerPlayerMinor: feeConfig.fixedAmountPerPlayerMinor,
-          expectedQueueCostMinor: expectedCost,
-          noShowPenaltyMinor,
-          frozenAt: endedAt,
-        },
-        update: { noShowPenaltyMinor, frozenAt: endedAt, version: { increment: 1 } },
-      });
-      const updated = await tx.queueWorkspace.update({
-        where: { queueMasterId, version: expected },
-        data: { endedAt, matchmakingRevision: { increment: 1 }, version: { increment: 1 } },
-      });
-      const noShowCount = roster.filter((player: any) => player.matchesPlayed === 0).length;
-      await audit(tx, request, {
-        action: "SESSION_ENDED",
-        entityType: "WORKSPACE",
-        entityId: queueMasterId,
-        reason: "Queue Master ended the session",
-        after: {
-          endedAt,
-          cancelledQueuedMatches: queued.length,
-          checkedInPlayers,
-          rosteredPlayers: roster.length,
-          noShowCount,
-          noShowPenaltyMinor,
-          noShowChargesMinor: noShowCount * noShowPenaltyMinor,
-        },
-      });
-      return updated;
     });
     const account = await db.queueMaster.findUnique({
       where: { id: queueMasterId },

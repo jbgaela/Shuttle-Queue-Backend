@@ -5,7 +5,7 @@ services:
     rootDir: .
     plan: starter
     buildCommand: npm ci --include=dev && npm run build
-    preDeployCommand: npm run prisma:push -- --skip-generate && npm run setup:ranking-tracking
+    preDeployCommand: npm run prisma:push -- --skip-generate && npm run setup:ranking-tracking && npm run setup:idle-session-ending
     startCommand: npm run start
     healthCheckPath: /health
     envVars:
@@ -13,6 +13,8 @@ services:
         sync: false
       - key: PUBLIC_RANKING_ACCESS_ENABLED
         value: "true"
+      - key: AUTO_END_IDLE_SESSIONS
+        value: "false"
       - key: PUBLIC_RANKING_LOCATION_REQUIRED
         value: "true"
     buildFilter:

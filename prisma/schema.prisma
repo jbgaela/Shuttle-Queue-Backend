@@ -172,12 +172,16 @@ model QueueWorkspace {
   queueMaster            QueueMaster @relation(fields: [queueMasterId], references: [id])
   startedAt              DateTime    @default(now())
   endedAt                DateTime?
+  endReason              String?
+  lastQueueActivityAt    DateTime?
   lateArrivalCutoffAt    DateTime?
   matchmakingAlgorithm   String      @default("v13-undefeated-ordered-gap-fallback")
   matchmakingRevision    Int         @default(1)
   createdAt              DateTime    @default(now())
   updatedAt              DateTime    @updatedAt
   version                Int         @default(1)
+
+  @@index([endedAt, lastQueueActivityAt])
 }
 
 model PublicRankingPublication {

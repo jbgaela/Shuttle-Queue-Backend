@@ -130,6 +130,45 @@ test("match participant ordering does not create a false review conflict", () =>
   assert.equal(merged.conflicts.length, 0);
   assert.equal(merged.snapshot.matches[0]!.status, "IN_PROGRESS");
 });
+test("recover-score selects only the reviewed match record", () => {
+  const base = fixture(),
+    local = fixture(),
+    cloud = fixture();
+  const match = {
+    id: "offline-score",
+    status: "IN_PROGRESS",
+    source: "MANUAL",
+    pointsToWin: 21,
+    winBy: 1,
+    scoreCap: 21,
+    bestOf: 1,
+    queuedAt: "2026-01-01T00:00:00.000Z",
+    participants: [],
+    scoreRevisions: [],
+    version: 1,
+  } as any;
+  base.matches = [structuredClone(match)];
+  local.matches = [{ ...structuredClone(match), status: "COMPLETED", winnerTeam: "A" }];
+  cloud.matches = [
+    {
+      ...structuredClone(match),
+      status: "CANCELLED",
+      cancellationReason: "Session ended after inactivity",
+    },
+  ];
+  local.players[0]!.displayName = "Local change";
+  cloud.players[0]!.displayName = "Cloud change";
+
+  const review = reviewSyncSnapshots(local, cloud, base);
+  const matchConflict = review.conflicts.find((item) => item.collection === "matches");
+  assert.ok(matchConflict);
+  const recovered = reviewSyncSnapshots(local, cloud, base, {
+    [matchConflict.key]: { choice: "recover-score" },
+  });
+
+  assert.equal(recovered.snapshot.matches[0]!.status, "COMPLETED");
+  assert.ok(recovered.conflicts.some((item) => item.collection === "players"));
+});
 test("delete versus edit remains reviewable and an unchanged deletion stays deleted", () => {
   const base = fixture(),
     local = fixture(),

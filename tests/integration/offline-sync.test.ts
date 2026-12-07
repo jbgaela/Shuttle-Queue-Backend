@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import { createApp } from "../../src/app.js";
+import { seedSyncMetadata, stampSnapshotChanges } from "@shuttle-queue/domain";
+import { createApp, sweepIdleQueueSessions } from "../../src/app.js";
 import { prisma } from "../../src/lib/db.js";
 import { passwordHash } from "../../src/lib/auth.js";
 import { persistSyncSnapshot } from "../../src/lib/sync-persistence.js";
@@ -45,10 +46,21 @@ const upload = (client: (typeof clients)[number], remote: any, snapshot: any, ex
     auditEvents: [],
     ...extra,
   });
+const metadataForLocalChanges = (remote: any, snapshot: any) => {
+  const at = new Date().toISOString();
+  return stampSnapshotChanges(
+    remote.snapshot,
+    snapshot,
+    remote.metadata ?? seedSyncMetadata(remote.snapshot, "integration-device", at),
+    "integration-device",
+    at,
+    remote.cloudRevision + 1,
+  );
+};
 before(async () => {
   if (!server.listening) await new Promise<void>((resolve) => server.once("listening", resolve));
   url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  for (let index = 0; index < 3; index += 1) {
+  for (let index = 0; index < 5; index += 1) {
     const username = `docker-sync-${index}`;
     const account = await prisma.queueMaster.create({
       data: {
@@ -185,6 +197,454 @@ test("real MongoDB: session scoring validates targets, versions, locks, and atom
     "if-match": String(ended.data.version),
   });
   assert.equal(unconfigured.data.scoringSetupRequired, true);
+});
+
+test("real MongoDB: only committed queue activity resets the idle clock", async () => {
+  const client = clients[3];
+  await call(client, "/workspace");
+  const staleAt = new Date(Date.now() - 3 * 60 * 60_000);
+  await prisma.queueWorkspace.update({
+    where: { queueMasterId: client.id },
+    data: { lastQueueActivityAt: staleAt },
+  });
+  const activityAt = () =>
+    prisma.queueWorkspace.findUniqueOrThrow({
+      where: { queueMasterId: client.id },
+      select: { lastQueueActivityAt: true },
+    });
+
+  await call(client, "/workspace");
+  await call(client, "/queue");
+  assert.equal((await activityAt()).lastQueueActivityAt?.getTime(), staleAt.getTime());
+
+  const settings = (await call(client, "/settings")).data;
+  const noOpSettingsSave = await call(client, "/settings", {}, "PATCH", {
+    "if-match": String(settings.version),
+  });
+  assert.equal(noOpSettingsSave.status, 200, JSON.stringify(noOpSettingsSave));
+  assert.equal((await activityAt()).lastQueueActivityAt?.getTime(), staleAt.getTime());
+
+  const failedRosterChange = await call(client, "/queue/players", { playerIds: [] }, "POST");
+  assert.equal(failedRosterChange.status, 422);
+  assert.equal((await activityAt()).lastQueueActivityAt?.getTime(), staleAt.getTime());
+
+  const accountPlayer = await call(
+    client,
+    "/players",
+    { displayName: "Idle Timer Player", gender: "MALE", skillLevel: "BEGINNER" },
+    "POST",
+  );
+  assert.equal(accountPlayer.status, 201, JSON.stringify(accountPlayer));
+  assert.equal((await activityAt()).lastQueueActivityAt?.getTime(), staleAt.getTime());
+
+  const currentSettings = (await call(client, "/settings")).data;
+  const sessionRuleChange = await call(
+    client,
+    "/settings",
+    { minimumRestMinutes: currentSettings.minimumRestMinutes + 1 },
+    "PATCH",
+    { "if-match": String(currentSettings.version) },
+  );
+  assert.equal(sessionRuleChange.status, 200, JSON.stringify(sessionRuleChange));
+  assert.ok((await activityAt()).lastQueueActivityAt!.getTime() > staleAt.getTime());
+
+  await prisma.queueWorkspace.update({
+    where: { queueMasterId: client.id },
+    data: { lastQueueActivityAt: staleAt },
+  });
+
+  const added = await call(
+    client,
+    "/queue/players",
+    { playerIds: [accountPlayer.data.id] },
+    "POST",
+  );
+  assert.equal(added.status, 201, JSON.stringify(added));
+  assert.ok((await activityAt()).lastQueueActivityAt!.getTime() > staleAt.getTime());
+
+  const syncBefore = (await call(client, "/sync/snapshot")).data;
+  const local = structuredClone(syncBefore.snapshot);
+  local.queuePlayers[0].status = "WAITING";
+  local.queuePlayers[0].checkedInAt = new Date().toISOString();
+  local.queuePlayers[0].queueEnteredAt = new Date().toISOString();
+  await prisma.queueWorkspace.update({
+    where: { queueMasterId: client.id },
+    data: { lastQueueActivityAt: staleAt },
+  });
+  const syncUpdated = await upload(client, syncBefore, local, {
+    metadata: metadataForLocalChanges(syncBefore, local),
+  });
+  assert.equal(syncUpdated.status, 200, JSON.stringify(syncUpdated));
+  assert.ok((await activityAt()).lastQueueActivityAt!.getTime() > staleAt.getTime());
+});
+
+test("real MongoDB: an idle sweep and a roster mutation cannot cross session closure", async () => {
+  const client = clients[4];
+  await call(client, "/workspace");
+  const player = await prisma.player.create({
+    data: {
+      queueMasterId: client.id,
+      displayName: "Idle Race Player",
+      normalizedName: "idle race player",
+      gender: "MALE",
+      skillLevel: "BEGINNER",
+      skillWeight: 2,
+    },
+  });
+  const staleAt = new Date(Date.now() - 3 * 60 * 60_000);
+  await prisma.queueWorkspace.update({
+    where: { queueMasterId: client.id },
+    data: { lastQueueActivityAt: staleAt },
+  });
+  const now = new Date();
+  const [endedCount, added] = await Promise.all([
+    sweepIdleQueueSessions(now, true),
+    call(client, "/queue/players", { playerIds: [player.id] }, "POST"),
+  ]);
+  const workspace = await prisma.queueWorkspace.findUniqueOrThrow({
+    where: { queueMasterId: client.id },
+  });
+  assert.ok(endedCount === 0 || endedCount === 1);
+  if (added.status === 201) {
+    assert.equal(endedCount, 0);
+    assert.equal(workspace.endedAt, null);
+    assert.ok(workspace.lastQueueActivityAt!.getTime() > staleAt.getTime());
+    assert.equal(await prisma.queuePlayer.count({ where: { queueMasterId: client.id } }), 1);
+  } else {
+    assert.equal(added.status, 409, JSON.stringify(added));
+    assert.ok(["SESSION_ENDED", "SESSION_CHANGED"].includes(added.error.code));
+    assert.equal(endedCount, 1);
+    assert.ok(workspace.endedAt);
+    assert.equal(await prisma.queuePlayer.count({ where: { queueMasterId: client.id } }), 0);
+  }
+});
+
+test("real MongoDB: idle sessions finalize once and an offline score recovers through reviewed sync", async () => {
+  const client = clients[2];
+  let workspace = (await call(client, "/workspace")).data;
+  const configured = await call(client, "/workspace/scoring", { pointsToWin: 15 }, "PATCH", {
+    "if-match": String(workspace.version),
+  });
+  assert.equal(configured.status, 200, JSON.stringify(configured));
+  workspace = configured.data;
+
+  const queuePlayerIds: string[] = [];
+  for (const name of ["Idle A", "Idle B"]) {
+    const player = await prisma.player.create({
+      data: {
+        queueMasterId: client.id,
+        displayName: name,
+        normalizedName: name.toLowerCase(),
+        gender: "MALE",
+        skillLevel: "BEGINNER",
+        skillWeight: 2,
+      },
+    });
+    const queued = await prisma.queuePlayer.create({
+      data: {
+        queueMasterId: client.id,
+        playerId: player.id,
+        displayNameSnapshot: name,
+        normalizedNameSnapshot: name.toLowerCase(),
+        genderSnapshot: "MALE",
+        skillLevelSnapshot: "BEGINNER",
+        skillWeightSnapshot: 2,
+        status: "PLAYING",
+        checkedInAt: new Date(),
+        queueEnteredAt: new Date(),
+      },
+    });
+    queuePlayerIds.push(queued.id);
+  }
+  const matchId = randomUUID();
+  const court = await prisma.court.create({
+    data: {
+      queueMasterId: client.id,
+      name: "Idle Court",
+      normalizedName: "idle court",
+      status: "OCCUPIED",
+      currentMatchId: matchId,
+    },
+  });
+  const startedAt = new Date();
+  const match = await prisma.match.create({
+    data: {
+      id: matchId,
+      queueMasterId: client.id,
+      courtId: court.id,
+      courtIdSnapshot: court.id,
+      courtNameSnapshot: court.name,
+      status: "IN_PROGRESS",
+      source: "MANUAL",
+      pointsToWin: 15,
+      winBy: 1,
+      scoreCap: 15,
+      bestOf: 1,
+      startedAt,
+    },
+  });
+  await prisma.matchParticipant.createMany({
+    data: queuePlayerIds.map((queuePlayerId, index) => ({
+      matchId: match.id,
+      queuePlayerId,
+      team: index === 0 ? "A" : "B",
+      teamSlot: 1,
+    })),
+  });
+  await prisma.queuePlayer.updateMany({
+    where: { id: { in: queuePlayerIds } },
+    data: { currentMatchId: match.id },
+  });
+  await prisma.queueFeeConfig.upsert({
+    where: { queueMasterId: client.id },
+    create: {
+      queueMasterId: client.id,
+      mode: "EQUAL_SPLIT",
+      fixedAmountPerPlayerMinor: null,
+      expectedQueueCostMinor: 1000,
+      noShowPenaltyMinor: 0,
+    },
+    update: {
+      mode: "EQUAL_SPLIT",
+      fixedAmountPerPlayerMinor: null,
+      expectedQueueCostMinor: 1000,
+      noShowPenaltyMinor: 0,
+      frozenAt: null,
+    },
+  });
+  const publicToken = randomUUID();
+  const createdPublication = await prisma.publicRankingPublication.create({
+    data: {
+      queueMasterId: client.id,
+      sessionStartedAt: workspace.startedAt,
+      publicToken,
+    },
+  });
+  const visitKey = randomBytes(32).toString("hex");
+  const blockedPublicRead = await call(client, `/public/rankings/${publicToken}`);
+  assert.equal(blockedPublicRead.status, 403);
+  const visit = await call(client, `/public/rankings/${publicToken}/visits`, {}, "POST", {
+    "x-ranking-visit-key": visitKey,
+  });
+  assert.equal(visit.status, 201, JSON.stringify(visit));
+  const granted = await call(
+    client,
+    `/public/rankings/${publicToken}/visits/location`,
+    { status: "GRANTED", latitude: 14.6, longitude: 121, accuracy: 10 },
+    "PATCH",
+    { "x-ranking-visit-key": visitKey },
+  );
+  assert.equal(granted.status, 200, JSON.stringify(granted));
+  const livePublicRead = await call(client, `/public/rankings/${publicToken}`, undefined, "GET", {
+    "x-ranking-visit-key": visitKey,
+  });
+  assert.equal(livePublicRead.data.state, "LIVE");
+  const syncBeforeEnd = (await call(client, "/sync/snapshot")).data;
+  const sweepAt = new Date();
+  const idleActivity = new Date(sweepAt.getTime() - 2 * 60 * 60_000 + 60_000);
+  await prisma.queueWorkspace.update({
+    where: { queueMasterId: client.id },
+    data: { lastQueueActivityAt: idleActivity },
+  });
+
+  assert.equal(await sweepIdleQueueSessions(sweepAt, false), 0);
+  assert.equal(await sweepIdleQueueSessions(sweepAt, true), 0);
+  const endAt = new Date(sweepAt.getTime() + 60_000);
+  const simultaneousSweeps = await Promise.all([
+    sweepIdleQueueSessions(endAt, true),
+    sweepIdleQueueSessions(endAt, true),
+  ]);
+  assert.deepEqual(simultaneousSweeps.sort(), [0, 1]);
+
+  const ended = await prisma.queueWorkspace.findUniqueOrThrow({
+    where: { queueMasterId: client.id },
+  });
+  assert.equal(ended.endReason, "IDLE");
+  assert.equal(ended.endedAt?.getTime(), endAt.getTime());
+  const cancelled = await prisma.match.findUniqueOrThrow({ where: { id: match.id } });
+  assert.equal(cancelled.status, "CANCELLED");
+  assert.equal(cancelled.cancellationReason, "Session ended after inactivity");
+  const releasedCourt = await prisma.court.findUniqueOrThrow({ where: { id: court.id } });
+  assert.equal(releasedCourt.status, "AVAILABLE");
+  assert.equal(releasedCourt.currentMatchId, null);
+  const checkedOut = await prisma.queuePlayer.findMany({ where: { id: { in: queuePlayerIds } } });
+  assert.ok(checkedOut.every((player) => player.status === "CHECKED_OUT"));
+  assert.ok(checkedOut.every((player) => player.checkedOutAt?.getTime() === endAt.getTime()));
+  assert.ok(checkedOut.every((player) => player.amountDueMinor === 0));
+  assert.ok(
+    (await prisma.queueFeeConfig.findUniqueOrThrow({ where: { queueMasterId: client.id } }))
+      .frozenAt,
+  );
+  const publication = await prisma.publicRankingPublication.findFirstOrThrow({
+    where: { queueMasterId: client.id, finalizedAt: { not: null } },
+  });
+  assert.equal(publication.sessionEndedAt?.getTime(), endAt.getTime());
+  assert.ok(publication.finalSnapshot);
+  assert.ok(
+    await prisma.auditLog.findFirst({
+      where: { queueMasterId: client.id, action: "SESSION_AUTO_ENDED_IDLE" },
+    }),
+  );
+  const finalPublicRead = await call(client, `/public/rankings/${publicToken}`, undefined, "GET", {
+    "x-ranking-visit-key": visitKey,
+  });
+  assert.equal(finalPublicRead.data.state, "FINAL");
+
+  const remoteAfterEnd = (await call(client, "/sync/snapshot")).data;
+  const local = structuredClone(syncBeforeEnd.snapshot);
+  const offlineEditedQueuePlayer = local.queuePlayers.find(
+    (player: any) => player.id === queuePlayerIds[0],
+  );
+  assert.ok(offlineEditedQueuePlayer);
+  const offlineEditedPlayer = local.players.find(
+    (player: any) => player.id === offlineEditedQueuePlayer.playerId,
+  );
+  assert.ok(offlineEditedPlayer);
+  offlineEditedPlayer.displayName = "Idle A Offline Edit";
+  const localMatch = local.matches.find((item: any) => item.id === match.id);
+  assert.ok(localMatch);
+  const revisionId = randomUUID();
+  const gameId = randomUUID();
+  const completedAt = new Date(endAt.getTime() - 30_000).toISOString();
+  localMatch.status = "COMPLETED";
+  localMatch.completedAt = completedAt;
+  localMatch.cancelledAt = null;
+  localMatch.cancellationReason = null;
+  localMatch.winnerTeam = "A";
+  localMatch.currentRevisionId = revisionId;
+  localMatch.scoreRevisions = [
+    {
+      id: revisionId,
+      matchId: match.id,
+      revisionNumber: 1,
+      winnerTeam: "A",
+      reason: null,
+      supersedesRevisionId: null,
+      createdAt: completedAt,
+      games: [
+        {
+          id: gameId,
+          scoreRevisionId: revisionId,
+          gameNumber: 1,
+          teamAScore: 15,
+          teamBScore: 10,
+          winnerTeam: "A",
+        },
+      ],
+    },
+  ];
+  const localMetadata = metadataForLocalChanges(syncBeforeEnd, local);
+  const review = await upload(client, syncBeforeEnd, local, { metadata: localMetadata });
+  assert.equal(review.status, 409, JSON.stringify(review));
+  assert.equal(review.error.code, "SYNC_REVIEW_REQUIRED");
+  const scoreConflict = review.error.details.conflicts.find(
+    (item: any) => item.key === `matches/${match.id}/$record`,
+  );
+  assert.equal(scoreConflict.scoreRecovery.available, true);
+  const genericKeepLocal = await upload(client, syncBeforeEnd, local, {
+    metadata: localMetadata,
+    resolutions: { [scoreConflict.key]: { choice: "local" } },
+    reviewedCloudRevision: remoteAfterEnd.cloudRevision,
+  });
+  assert.equal(genericKeepLocal.status, 409);
+  assert.equal(genericKeepLocal.error.code, "SCORE_RECOVERY_REQUIRES_REVIEW");
+  const choices = Object.fromEntries(
+    review.error.details.conflicts.map((item: any) => [
+      item.key,
+      {
+        choice:
+          item.key === scoreConflict.key
+            ? "recover-score"
+            : item.key.startsWith("queuePlayers/")
+              ? "local"
+              : "cloud",
+      },
+    ]),
+  );
+  const operationId = randomUUID();
+  const recoveryBody = {
+    resolutions: choices,
+    reviewedCloudRevision: remoteAfterEnd.cloudRevision,
+    operationId,
+  };
+  const recovered = await upload(client, syncBeforeEnd, local, {
+    ...recoveryBody,
+    metadata: localMetadata,
+  });
+  assert.equal(recovered.status, 200, JSON.stringify(recovered));
+  const completed = await prisma.match.findUniqueOrThrow({ where: { id: match.id } });
+  assert.equal(completed.status, "COMPLETED");
+  assert.equal(
+    (await prisma.queuePlayer.findUniqueOrThrow({ where: { id: queuePlayerIds[0] } }))
+      .displayNameSnapshot,
+    "Idle A Offline Edit",
+  );
+  const stillEnded = await prisma.queueWorkspace.findUniqueOrThrow({
+    where: { queueMasterId: client.id },
+  });
+  assert.equal(stillEnded.endedAt?.getTime(), endAt.getTime());
+  assert.equal(stillEnded.endReason, "IDLE");
+  const recoveredPlayers = await prisma.queuePlayer.findMany({
+    where: { id: { in: queuePlayerIds } },
+  });
+  assert.ok(recoveredPlayers.every((player) => player.status === "CHECKED_OUT"));
+  assert.equal(
+    recoveredPlayers.find((player) => player.id === queuePlayerIds[0])?.matchesPlayed,
+    1,
+  );
+  assert.ok(recoveredPlayers.every((player) => player.amountDueMinor === 500));
+  const replay = await upload(client, syncBeforeEnd, local, {
+    ...recoveryBody,
+    metadata: localMetadata,
+  });
+  assert.equal(replay.status, 200, JSON.stringify(replay));
+  assert.equal(replay.data.alreadyApplied, true);
+  assert.equal(
+    await prisma.auditLog.count({
+      where: { queueMasterId: client.id, action: "MATCH_SCORE_RECOVERED_AFTER_IDLE_END" },
+    }),
+    1,
+  );
+  const finalPublication = await prisma.publicRankingPublication.findUniqueOrThrow({
+    where: { id: createdPublication.id },
+  });
+  const finalSnapshot = finalPublication.finalSnapshot as any;
+  assert.ok(finalSnapshot);
+  assert.equal(finalSnapshot.matches.length, 1);
+  assert.deepEqual(
+    finalSnapshot.matches[0]?.games.map((game: any) => [game.teamAScore, game.teamBScore]),
+    [[15, 10]],
+  );
+  const refreshedPublicRead = await call(
+    client,
+    `/public/rankings/${publicToken}`,
+    undefined,
+    "GET",
+    { "x-ranking-visit-key": visitKey },
+  );
+  assert.equal(refreshedPublicRead.data.state, "FINAL");
+  assert.equal(
+    refreshedPublicRead.data.rankings.find((row: any) => row.player === "Idle A Offline Edit")
+      ?.wins,
+    1,
+  );
+  const publicPlayerKey = refreshedPublicRead.data.rankings.find(
+    (row: any) => row.player === "Idle A Offline Edit",
+  )?.playerKey;
+  const recoveredPublicHistory = await call(
+    client,
+    `/public/rankings/${publicToken}/players/${publicPlayerKey}/history`,
+    undefined,
+    "GET",
+    { "x-ranking-visit-key": visitKey },
+  );
+  assert.deepEqual(
+    recoveredPublicHistory.data.matches[0]?.games.map((game: any) => [
+      game.teamAScore,
+      game.teamBScore,
+    ]),
+    [[15, 10]],
+  );
 });
 
 test("real MongoDB: sync snapshots negotiate gzip without changing the envelope", async () => {

@@ -1,6 +1,6 @@
 import type { CloudSnapshotV2 } from "./index.js";
 
-export type SyncChoice = { choice: "local" | "cloud" | "rename"; name?: string };
+export type SyncChoice = { choice: "local" | "cloud" | "rename" | "recover-score"; name?: string };
 export type SyncConflict = {
   key: string;
   collection: string;
@@ -9,6 +9,7 @@ export type SyncConflict = {
   local: unknown;
   cloud: unknown;
   kind: "edit" | "identity" | "session";
+  scoreRecovery?: { available: boolean; reason: string };
 };
 export type SyncChoices = Record<string, SyncChoice>;
 export type SessionResetMarker = {
@@ -102,7 +103,11 @@ export function reviewSyncSnapshots(
     if (base && equal(normalize(right), normalize(previous))) return copy(left);
     const key = `${collection}/${id}/${field}`;
     const selected = choices[key];
-    if (selected?.choice === "local") return copy(left);
+    if (
+      selected?.choice === "local" ||
+      (selected?.choice === "recover-score" && collection === "matches" && field === "$record")
+    )
+      return copy(left);
     if (selected?.choice === "cloud") return copy(right);
     conflicts.push({ key, collection, id, field, local: left ?? null, cloud: right ?? null, kind });
     return copy(right);

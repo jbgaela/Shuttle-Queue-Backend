@@ -137,6 +137,7 @@ export type DomainWorkspace = {
   scoringTarget?: number | null;
   startedAt: string;
   endedAt?: string | null;
+  endReason?: "IDLE" | "MANUAL" | null;
   lateArrivalCutoffAt?: string | null;
   matchmakingAlgorithm: string;
   matchmakingRevision: number;
